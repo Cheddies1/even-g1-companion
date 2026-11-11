@@ -13,6 +13,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- T3 thread notifications restart after a reboot (t3/T3BootReceiver). -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Phone-mic capture. RECORD_AUDIO is requested at runtime; the
          microphone foreground-service type is what keeps the mic live once
@@ -58,6 +60,25 @@
         <receiver
             android:name=".service.RegionOfferReceiver"
             android:exported="false" />
+        <!-- T3 Code thread notifications (docs/plans/t3-notifications.md). Its own
+             service so it outlives the Flutter engine, unlike CompanionForegroundService. -->
+        <service
+            android:name=".t3.T3NotifyService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Holds a connection to the user's self-hosted coding-agent server and notifies when an agent thread needs the user." />
+        </service>
+        <receiver
+            android:name=".t3.T3BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <service
             android:name=".service.GpsTraceService"
             android:enabled="true"
@@ -126,6 +147,8 @@
 
          In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
     <queries>
+        <!-- T3 notifications open the T3 Code app. -->
+        <package android:name="com.t3tools.t3code" />
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>

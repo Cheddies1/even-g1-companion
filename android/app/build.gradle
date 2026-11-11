@@ -60,4 +60,6 @@ dependencies {
     // Wearable Data Layer for the Galaxy Watch remote (watch/WatchBridge.kt).
     implementation 'com.google.android.gms:play-services-wearable:19.0.0'
     testImplementation 'junit:junit:4.13.2'
+    // Real org.json for JVM tests (the android.jar stubs throw); T3 relay parsing.
+    testImplementation 'org.json:json:20240303'
 }

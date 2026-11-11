@@ -61,6 +61,16 @@ Nothing in flight. The walking navigation work (plan phases 1-6 and region sync)
 
 ## Next — Prioritised
 
+### t3-notifications: T3 Code thread notifications on phone, watch and glasses
+- **Status**: In progress (phase 1 done; phase 2 built on branch `t3-notifications`, device testing part-done)
+- **Priority**: High
+- **Context**: [plans/t3-notifications.md](plans/t3-notifications.md) owns the design. T3 Code on deepthought gives no alert when a thread is blocked or finished. A Codex-owned `t3-relay` on deepthought turns T3 thread state into a narrow event stream; the companion app receives it in native Kotlin and posts one Android notification per thread, which Glance relays to the glasses and Galaxy Wearable mirrors to the watch. Works without glasses. A swipeable "dev dashboard" mode was considered and dropped on 2026-11-11.
+- **Acceptance**:
+  - [x] Phase 1 (2026-11-11): Codex built `t3-relay` at `https://deepthought.tail082c0b.ts.net:9447` (t3-relay `79db04e`, deepthought `04c2e06`); contract in [t3-relay-contract.md](t3-relay-contract.md). It polls T3's SQLite projections read-only; a secret prompt leaves the run `running` with a waiting input card, and both count as waiting. Open: live T3 restart check.
+  - [x] Phase 2: `t3/T3NotifyService` (own `specialUse` FGS, option A), `T3RelayClient` (SSE, cursor resume, 410 snapshot), `T3Attention` pure core with 8 JVM tests; boot and update restart; Settings toggle; Glance policy lets channels `t3_waiting`/`t3_threads` through (2 Dart tests). Debug: `am broadcast ... -a com.eddie.evencompanion.T3_NOTIFY --es cmd on|off|status|reset [--es url X]`, logcat `G1T3`.
+  - [ ] Phase 3 (part-done 2026-11-11): verified raise and clear for all three states against a mock relay; real relay connected (4 inbox threads posted); alerts reached the glasses through Glance and Eddie read them on tilt-up; repost after an app update (the update empties the shade; boot path assumed the same, untested). Still open: reconnect after a real network drop, overnight screen-off, reboot, watch mirror, a live `waiting` from a real secret prompt.
+- **Notes**: Delegate all deepthought work to Codex. Do not host the receiver in `CompanionForegroundService` without the `companion-lifetime-decision` step 2 design pass. Behaviour to watch: Glance dismisses a T3 alert on the phone once it has been read on the glasses (existing Glance seen-dismissal); the thread stays unsettled and is not re-alerted until its state or run changes. Long summaries page very slowly in Glance; consider a shorter glasses text if that grates. Wireless `adb install` over Tailscale can hang on the streamed install: `adb push` then `adb shell pm install -r` works.
+
 ### navigate-v1-open-items: Walking navigation v1 - leftovers after the plan closed
 - **Status**: Next
 - **Priority**: Medium (carried over from `navigate-cleanup`)

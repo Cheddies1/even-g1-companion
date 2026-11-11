@@ -1,5 +1,6 @@
 import 'package:even_companion/ble_manager.dart';
 import 'package:even_companion/models/notification_package_preference.dart';
+import 'package:even_companion/services/app_log.dart';
 import 'package:even_companion/services/app_settings_store.dart';
 import 'package:even_companion/services/assistant_backend_config.dart';
 import 'package:even_companion/services/companion_controller.dart';
@@ -24,6 +25,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _initialized = false;
   bool _saving = false;
   bool _obscureApiKey = true;
+  bool _t3NotifyEnabled = false;
 
   @override
   void initState() {
@@ -44,9 +46,11 @@ class _SettingsPageState extends State<SettingsPage> {
     await AppSettingsStore.get.init();
     await NotificationSettingsStore.get.init();
     await CompanionController.get.refreshCompanionState();
+    final t3Status = await BleManager.invokeMethod<Map>('t3NotifyStatus');
     if (!mounted) {
       return;
     }
+    _t3NotifyEnabled = t3Status?['enabled'] == true;
     _applyStoreValues();
     setState(() {
       _initialized = true;
@@ -510,6 +514,30 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  /// T3 Code thread notifications (docs/plans/t3-notifications.md). The
+  /// listener is native and keeps running after the app is closed.
+  Widget _buildT3NotificationsSection() {
+    return _buildSectionCard(
+      child: SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('T3 thread alerts'),
+        subtitle: Text(
+          'Notify when a T3 Code thread needs input, has finished its turn, or failed. '
+          'Works without the glasses and keeps running when the app is closed.',
+          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: const Color(0xFF9AB7C8),
+              ),
+        ),
+        value: _t3NotifyEnabled,
+        onChanged: (enabled) async {
+          setState(() => _t3NotifyEnabled = enabled);
+          await BleManager.invokeMethod('t3NotifySetEnabled', {'enabled': enabled});
+          AppLog.info('T3 thread alerts ${enabled ? 'enabled' : 'disabled'}', tag: 'T3Notify');
+        },
+      ),
+    );
+  }
+
   Widget _buildPermissionsSection() {
     final controller = CompanionController.get;
     return _buildSectionCard(
@@ -559,6 +587,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 _buildNotificationFiltersSection(),
                 const SizedBox(height: 16),
                 _buildFirmwareSettingsSection(),
+                const SizedBox(height: 16),
+                _buildT3NotificationsSection(),
                 const SizedBox(height: 16),
                 _buildPermissionsSection(),
               ],

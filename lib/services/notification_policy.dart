@@ -17,6 +17,13 @@ class NotificationPolicy {
     'com.eddie.evencompanion',
   };
 
+  /// The app's own notifications stay off the glasses, except T3 thread
+  /// alerts (docs/plans/t3-notifications.md), which exist to reach them.
+  static const Set<String> _ownChannelsForGlance = {
+    't3_waiting',
+    't3_threads',
+  };
+
   static const Set<String> _protectedPackages = {
     'com.google.android.apps.youtube',
     'com.google.android.youtube',
@@ -25,7 +32,8 @@ class NotificationPolicy {
 
   static NotificationDisposition classify(CompanionNotification notification) {
     final packageName = notification.packageName.trim().toLowerCase();
-    if (_blockedPackages.contains(packageName)) {
+    if (_blockedPackages.contains(packageName) &&
+        !_ownChannelsForGlance.contains(notification.channelId)) {
       return NotificationDisposition.blocked;
     }
     if (notification.isCall) {

@@ -187,6 +187,15 @@ class BleMethodChannel(
                 result.success(true)
             }
             "regionCurrentFix" -> com.eddie.evencompanion.service.RegionSync.currentFix(context, result)
+            "t3NotifyStatus" -> result.success(
+                com.eddie.evencompanion.t3.T3NotifyService.statusForDart(context.applicationContext)
+            )
+            "t3NotifySetEnabled" -> {
+                com.eddie.evencompanion.t3.T3NotifyService.setEnabled(
+                    context.applicationContext, call.argument<Boolean>("enabled") ?: false,
+                )
+                result.success(true)
+            }
             "isNotificationAccessEnabled" -> isNotificationAccessEnabled(call, result)
             "openNotificationAccessSettings" -> openNotificationAccessSettings(call, result)
             "startCompanionService" -> startCompanionService(call, result)

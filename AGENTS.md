@@ -135,6 +135,12 @@ Watch remote (debug): `am broadcast -p com.eddie.evencompanion -a com.eddie.even
 message; the ack and published state log under `adb logcat -s G1Watch`, the controller under `[Watch]`.
 Plan: [docs/plans/watch-remote-spike.md](docs/plans/watch-remote-spike.md).
 
+T3 thread alerts (debug): `am broadcast -p com.eddie.evencompanion -a com.eddie.evencompanion.T3_NOTIFY
+--es cmd on|off|status|reset [--es url <base>]`; open the app once after install; logcat `G1T3`. Default relay
+`https://deepthought.tail082c0b.ts.net:9447` (Codex-owned `t3-relay`, contract
+[docs/t3-relay-contract.md](docs/t3-relay-contract.md)); an empty `url` does not survive `adb shell`, pass the full URL.
+Plan: [docs/plans/t3-notifications.md](docs/plans/t3-notifications.md).
+
 GPS trace recorder (debug): `am broadcast ... -a com.eddie.evencompanion.GPS_TRACE --es cmd
 start|stop`, app foregrounded to start; CSVs hold real coordinates, keep them in gitignored
 `logs/gps/`. See [docs/FINDINGS-screen-off-gps.md](docs/FINDINGS-screen-off-gps.md).

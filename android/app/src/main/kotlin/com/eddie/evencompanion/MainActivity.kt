@@ -25,6 +25,8 @@ class MainActivity: FlutterActivity(), EventChannel.StreamHandler {
         com.eddie.evencompanion.service.RegionSync.registerDebugReceiver(this)
         com.eddie.evencompanion.watch.WatchBridge.registerDebugReceiver(this)
         com.eddie.evencompanion.service.RegionSync.resumeAll(applicationContext)
+        com.eddie.evencompanion.t3.T3NotifyService.registerDebugReceiver(this)
+        com.eddie.evencompanion.t3.T3NotifyService.start(applicationContext)
         com.eddie.evencompanion.service.NavBridge.handleIntent(intent)
     }
 
