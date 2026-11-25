@@ -311,6 +311,55 @@ object PhoneCaptureRecorder {
     }
 
     /**
+     * Stops recording and writes a temporary 16 kHz mono 16-bit PCM WAV under
+     * `cache/assistant-temp/` for interactive voice queries, leaving the
+     * public `Recordings/Even Companion/` collection untouched.
+     */
+    @Synchronized
+    fun stopToTemp(): Map<String, Any> {
+        if (!isRecording) {
+            android.util.Log.i("GlanceAssistant", "Recorder stopToTemp ignored: not recording")
+            return mapOf("success" to false)
+        }
+
+        isRecording = false
+        teardownCapture()
+
+        val pcmFile = tempPcmFile ?: return mapOf("success" to false)
+        val tempDir = File(appContext.cacheDir, "assistant-temp").apply { mkdirs() }
+        val fileName = "phone_ask_${
+            SimpleDateFormat("yyyyMMdd_HHmmss", Locale.UK).format(Date())
+        }.wav"
+        val wavFile = File(tempDir, fileName)
+        val durationMs = System.currentTimeMillis() - recordingStartedAtMs
+
+        return try {
+            FileOutputStream(wavFile, false).use { output ->
+                WavRecordingStore.writeWaveFile(pcmFile, output)
+            }
+            pcmFile.delete()
+            tempPcmFile = null
+
+            mapOf(
+                "success" to true,
+                "localPath" to wavFile.absolutePath,
+                "fileName" to fileName,
+                "pcmBytes" to pcmBytesWritten,
+                "durationMs" to durationMs,
+            )
+        } catch (e: Exception) {
+            android.util.Log.w("GlanceAssistant", "Phone recorder stopToTemp failed", e)
+            wavFile.delete()
+            pcmFile.delete()
+            tempPcmFile = null
+            mapOf(
+                "success" to false,
+                "error" to (e.message ?: "temp capture failed"),
+            )
+        }
+    }
+
+    /**
      * Cancels the current recording without saving.
      *
      * Safe to call when not recording. Releases the audio hardware and cleans

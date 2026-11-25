@@ -60,14 +60,17 @@ class CompanionController extends ChangeNotifier {
   String get activeDisplayOwnerLabel => _activeDisplayOwner;
   bool get hasActiveDisplay =>
       GlanceAssistantService.get.isDisplayVisible ||
+      GlanceAssistantService.get.isBusy ||
       GlanceService.get.isVisible ||
       CaptureService.get.isDisplayVisible ||
       NavigateService.get.isVisible ||
       WalkNavigatorService.get.isActive ||
-      ChatService.get.isDisplayVisible;
+      ChatService.get.isDisplayVisible ||
+      ChatService.get.isBusy;
 
   String get _activeDisplayOwner {
-    if (GlanceAssistantService.get.isDisplayVisible) {
+    if (GlanceAssistantService.get.isDisplayVisible ||
+        GlanceAssistantService.get.isBusy) {
       return 'GlanceAssistant';
     }
     if (GlanceService.get.isVisible) {
@@ -79,7 +82,7 @@ class CompanionController extends ChangeNotifier {
     if (NavigateService.get.isVisible) {
       return 'Navigate';
     }
-    if (ChatService.get.isDisplayVisible) {
+    if (ChatService.get.isDisplayVisible || ChatService.get.isBusy) {
       return 'Chat';
     }
     return 'none';
@@ -227,7 +230,7 @@ class CompanionController extends ChangeNotifier {
         await _handleNavigateGesture(eventId);
         break;
       case AppMode.chat:
-        await _handleChatGesture(eventId);
+        await _handleChatGesture(eventId, side: side);
         break;
     }
     _logDisplayStateIfChanged('HandleGlassesGesture.event=$eventId');
@@ -387,6 +390,16 @@ class CompanionController extends ChangeNotifier {
       case 1:
         // Single tap. Only forwarded by the firmware while a tap-enabled
         // surface is up (see Proto.isTapSurfaceOpen).
+        if (GlanceAssistantService.get.isTapPagingActive) {
+          if (side == 'L') {
+            await GlanceAssistantService.get.previousPage();
+            _statusMessage = 'Assistant previous page';
+          } else {
+            await GlanceAssistantService.get.nextPage();
+            _statusMessage = 'Assistant next page';
+          }
+          break;
+        }
         if (GlanceAssistantService.get.isDisplayVisible ||
             !GlanceService.get.isTapPagingActive) {
           AppLog.debug(
@@ -406,7 +419,8 @@ class CompanionController extends ChangeNotifier {
         break;
       case 0:
         _cancelPendingTiltUpIntent(reason: 'glance-close');
-        if (GlanceAssistantService.get.isDisplayVisible) {
+        if (GlanceAssistantService.get.isDisplayVisible ||
+            GlanceAssistantService.get.isBusy) {
           await GlanceAssistantService.get.close();
           _statusMessage = 'Assistant closed';
           break;
@@ -773,8 +787,20 @@ class CompanionController extends ChangeNotifier {
     }
   }
 
-  Future<void> _handleChatGesture(int eventId) async {
+  Future<void> _handleChatGesture(int eventId, {String? side}) async {
     switch (eventId) {
+      case 1:
+        if (!ChatService.get.isTapPagingActive) {
+          break;
+        }
+        if (side == 'L') {
+          await ChatService.get.previousPage();
+          _statusMessage = 'Chat previous page';
+        } else {
+          await ChatService.get.nextPage();
+          _statusMessage = 'Chat next page';
+        }
+        break;
       case 0:
         _cancelPendingTiltUpIntent(reason: 'chat-close');
         if (ChatService.get.shouldIgnoreCloseGesture()) {
@@ -785,11 +811,10 @@ class CompanionController extends ChangeNotifier {
               ChatService.get.isThinking ? 'Chat working' : 'Chat submitting';
           break;
         }
-        await ChatService.get.closeVisibleDisplay();
+        _statusMessage = await ChatService.get.cancelOrCloseDisplay();
         AppLog.debug(
           '${DateTime.now()} DisplayState: source=GestureClose service=Chat currentMode=${_activeMode.label}',
         );
-        _statusMessage = 'Chat ready';
         break;
       case 2:
         if (_shouldIgnoreVoiceGesture()) {

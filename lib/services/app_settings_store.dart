@@ -11,27 +11,33 @@ class AppSettingsStore extends ChangeNotifier {
 
   static const _secureStorage = FlutterSecureStorage();
 
-  static const _apiKeyStorageKey = 'assistant.api_key';
-  static const _baseUrlPrefKey = 'assistant.base_url';
-  static const _chatModelPrefKey = 'assistant.chat_model';
-  static const _transcriptionModelPrefKey = 'assistant.transcription_model';
-  static const _transcriptionBaseUrlPrefKey =
-      'assistant.transcription_base_url';
-  /// SharedPreferences keys written by the retired Hermes backend. Deleted
-  /// on every [init] so a device upgraded from a Hermes build does not keep
-  /// dead settings. See `hermes-dewire-chat` in docs/current-worklist.md.
-  static const _retiredHermesPrefKeys = <String>[
+  // Office Companion hub settings (shared assistant backend).
+  static const _officeHubBaseUrlPrefKey = 'office_hub.base_url';
+  static const _officeHubSpeakRepliesPrefKey = 'office_hub.speak_replies';
+  static const _officeHubVoicePrefKey = 'office_hub.voice';
+
+  /// SharedPreferences keys written by retired backends (Hermes, direct
+  /// OpenAI, direct Speaches). Purged idempotently on [init] so stale
+  /// endpoints never linger on upgraded devices.
+  static const _retiredPrefKeys = <String>[
     'assistant.backend',
     'assistant.hermes_fallback',
     'assistant.hermes_base_url',
     'assistant.hermes_chat_model',
     'assistant.hermes_timeout_seconds',
+    'assistant.base_url',
+    'assistant.chat_model',
+    'assistant.transcription_model',
+    'assistant.transcription_base_url',
   ];
 
-  /// Secure-storage key that held the Hermes bearer token. Deleted on
-  /// [init] so a credential for a decommissioned service does not linger
-  /// in the keystore.
-  static const _retiredHermesApiKeyStorageKey = 'assistant.hermes_api_key';
+  /// Secure-storage keys that held retired bearer tokens (Hermes, OpenAI).
+  /// Purged on [init] so unused credentials do not linger in the keystore.
+  static const _retiredSecureKeys = <String>[
+    'assistant.hermes_api_key',
+    'assistant.api_key',
+  ];
+
   static const _headUpModePrefKey = 'firmware.head_up_mode';
   static const _doubleTapActionPrefKey = 'firmware.double_tap_action';
   static const _brightnessLevelPrefKey = 'firmware.brightness_level';
@@ -42,11 +48,9 @@ class AppSettingsStore extends ChangeNotifier {
   bool _initialized = false;
   bool _initializing = false;
 
-  String _apiKey = '';
-  String _baseUrl = '';
-  String _chatModel = '';
-  String _transcriptionModel = '';
-  String _transcriptionBaseUrl = '';
+  String _officeHubBaseUrl = '';
+  bool _officeHubSpeakReplies = false;
+  String _officeHubVoice = '';
   HeadUpMode _headUpMode = HeadUpMode.unknown;
   DoubleTapAction _doubleTapAction = DoubleTapAction.unknown;
   int? _brightnessLevel;
@@ -55,16 +59,18 @@ class AppSettingsStore extends ChangeNotifier {
   String _lastWearState = '';
 
   bool get isInitialized => _initialized;
-  String get apiKey => _apiKey;
-  String get baseUrl => _baseUrl;
-  String get chatModel => _chatModel;
-  String get transcriptionModel => _transcriptionModel;
 
-  /// Base URL of the speech-to-text endpoint, e.g.
-  /// `http://deepthought:56478/v1`. Separate from [baseUrl] because
-  /// transcription runs on the local whisper-server while chat stays on
-  /// OpenAI. Empty falls back to the build default.
-  String get transcriptionBaseUrl => _transcriptionBaseUrl;
+  /// Runtime override for the Office Companion hub base URL (empty = build
+  /// default `https://deepthought.tail082c0b.ts.net:9448`).
+  String get officeHubBaseUrl => _officeHubBaseUrl;
+
+  /// Whether assistant replies should be spoken aloud via `/v1/voice/speak`
+  /// WAV playback on the phone speaker/earbuds.
+  bool get officeHubSpeakReplies => _officeHubSpeakReplies;
+
+  /// Optional voice name selected from `GET /v1/voice/voices`. Empty uses the
+  /// hub's configured default (currently `Samantha` on the M1 Mac).
+  String get officeHubVoice => _officeHubVoice;
 
   /// Last head-up mode the user picked from the Settings screen, or
   /// [HeadUpMode.unknown] if they have never picked. Persisted across
@@ -93,8 +99,6 @@ class AppSettingsStore extends ChangeNotifier {
   /// app restarts so auto-reconnect can skip a cradle-docked glasses pair.
   String get lastWearState => _lastWearState;
 
-  bool get hasRuntimeApiKey => _apiKey.trim().isNotEmpty;
-
   Future<void> init() async {
     if (_initialized || _initializing) {
       return;
@@ -102,15 +106,12 @@ class AppSettingsStore extends ChangeNotifier {
     _initializing = true;
     try {
       final prefs = await SharedPreferences.getInstance();
-      _apiKey =
-          (await _secureStorage.read(key: _apiKeyStorageKey) ?? '').trim();
-      _baseUrl = (prefs.getString(_baseUrlPrefKey) ?? '').trim();
-      _chatModel = (prefs.getString(_chatModelPrefKey) ?? '').trim();
-      _transcriptionModel =
-          (prefs.getString(_transcriptionModelPrefKey) ?? '').trim();
-      _transcriptionBaseUrl =
-          (prefs.getString(_transcriptionBaseUrlPrefKey) ?? '').trim();
-      await _purgeRetiredHermesSettings(prefs);
+      _officeHubBaseUrl =
+          (prefs.getString(_officeHubBaseUrlPrefKey) ?? '').trim();
+      _officeHubSpeakReplies =
+          prefs.getBool(_officeHubSpeakRepliesPrefKey) ?? false;
+      _officeHubVoice = (prefs.getString(_officeHubVoicePrefKey) ?? '').trim();
+      await _purgeRetiredAssistantSettings(prefs);
       _headUpMode = _readHeadUpMode(prefs);
       _doubleTapAction = _readDoubleTapAction(prefs);
       _brightnessLevel = prefs.containsKey(_brightnessLevelPrefKey)
@@ -126,19 +127,20 @@ class AppSettingsStore extends ChangeNotifier {
     }
   }
 
-  /// Removes every stored value the retired Hermes backend left behind.
-  /// Idempotent: after the first run the keys are absent and each call is a
-  /// no-op, so this stays cheap enough to run on every [init].
-  Future<void> _purgeRetiredHermesSettings(SharedPreferences prefs) async {
-    for (final key in _retiredHermesPrefKeys) {
+  /// Removes stored values left behind by retired direct-OpenAI / Speaches /
+  /// Hermes builds. Idempotent and safe to run on every [init].
+  Future<void> _purgeRetiredAssistantSettings(SharedPreferences prefs) async {
+    for (final key in _retiredPrefKeys) {
       if (prefs.containsKey(key)) {
         await prefs.remove(key);
       }
     }
-    if (await _secureStorage.containsKey(
-      key: _retiredHermesApiKeyStorageKey,
-    )) {
-      await _secureStorage.delete(key: _retiredHermesApiKeyStorageKey);
+    for (final key in _retiredSecureKeys) {
+      try {
+        if (await _secureStorage.containsKey(key: key)) {
+          await _secureStorage.delete(key: key);
+        }
+      } catch (_) {}
     }
   }
 
@@ -168,65 +170,60 @@ class AppSettingsStore extends ChangeNotifier {
     return DoubleTapAction.unknown;
   }
 
-  Future<void> saveAssistantSettings({
-    required String apiKey,
+  Future<void> saveOfficeHubSettings({
     required String baseUrl,
-    required String chatModel,
-    required String transcriptionModel,
-    required String transcriptionBaseUrl,
+    required bool speakReplies,
+    required String voice,
   }) async {
     await init();
-    final normalizedApiKey = apiKey.trim();
     final normalizedBaseUrl = baseUrl.trim();
-    final normalizedChatModel = chatModel.trim();
-    final normalizedTranscriptionModel = transcriptionModel.trim();
-    final normalizedTranscriptionBaseUrl = transcriptionBaseUrl.trim();
-
+    final normalizedVoice = voice.trim();
     final prefs = await SharedPreferences.getInstance();
 
-    if (normalizedApiKey.isEmpty) {
-      await _secureStorage.delete(key: _apiKeyStorageKey);
-    } else {
-      await _secureStorage.write(
-        key: _apiKeyStorageKey,
-        value: normalizedApiKey,
-      );
-    }
-
     await _writeOptionalPref(
       prefs: prefs,
-      key: _baseUrlPrefKey,
+      key: _officeHubBaseUrlPrefKey,
       value: normalizedBaseUrl,
     );
+    await prefs.setBool(_officeHubSpeakRepliesPrefKey, speakReplies);
     await _writeOptionalPref(
       prefs: prefs,
-      key: _chatModelPrefKey,
-      value: normalizedChatModel,
-    );
-    await _writeOptionalPref(
-      prefs: prefs,
-      key: _transcriptionModelPrefKey,
-      value: normalizedTranscriptionModel,
-    );
-    await _writeOptionalPref(
-      prefs: prefs,
-      key: _transcriptionBaseUrlPrefKey,
-      value: normalizedTranscriptionBaseUrl,
+      key: _officeHubVoicePrefKey,
+      value: normalizedVoice,
     );
 
-    _apiKey = normalizedApiKey;
-    _baseUrl = normalizedBaseUrl;
-    _chatModel = normalizedChatModel;
-    _transcriptionModel = normalizedTranscriptionModel;
-    _transcriptionBaseUrl = normalizedTranscriptionBaseUrl;
+    _officeHubBaseUrl = normalizedBaseUrl;
+    _officeHubSpeakReplies = speakReplies;
+    _officeHubVoice = normalizedVoice;
     notifyListeners();
   }
 
+  Future<void> setOfficeHubSpeakReplies(bool speakReplies) async {
+    await init();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_officeHubSpeakRepliesPrefKey, speakReplies);
+    if (_officeHubSpeakReplies != speakReplies) {
+      _officeHubSpeakReplies = speakReplies;
+      notifyListeners();
+    }
+  }
+
+  Future<void> setOfficeHubVoice(String voice) async {
+    await init();
+    final normalized = voice.trim();
+    final prefs = await SharedPreferences.getInstance();
+    await _writeOptionalPref(
+      prefs: prefs,
+      key: _officeHubVoicePrefKey,
+      value: normalized,
+    );
+    if (_officeHubVoice != normalized) {
+      _officeHubVoice = normalized;
+      notifyListeners();
+    }
+  }
+
   /// Persist the user's head-up choice across app restarts.
-  ///
-  /// Saves only — does not push to the firmware. The companion app's
-  /// `DeviceStatusService.setHeadUpMode` orchestrates the BLE write and
-  /// then calls this for storage.
   Future<void> setHeadUpMode(HeadUpMode mode) async {
     await init();
     final prefs = await SharedPreferences.getInstance();
@@ -241,8 +238,7 @@ class AppSettingsStore extends ChangeNotifier {
     }
   }
 
-  /// Persist the user's double-tap choice across app restarts. See
-  /// [setHeadUpMode] for the orchestration model.
+  /// Persist the user's double-tap choice across app restarts.
   Future<void> setDoubleTapAction(DoubleTapAction action) async {
     await init();
     final prefs = await SharedPreferences.getInstance();
@@ -258,9 +254,6 @@ class AppSettingsStore extends ChangeNotifier {
   }
 
   /// Persist the brightness level the user last sent to the glasses.
-  ///
-  /// Pass null to clear the persisted level (e.g. on factory reset). See
-  /// [setHeadUpMode] for the orchestration model.
   Future<void> setBrightnessLevel(int? level) async {
     await init();
     final prefs = await SharedPreferences.getInstance();
@@ -275,8 +268,7 @@ class AppSettingsStore extends ChangeNotifier {
     }
   }
 
-  /// Persist the auto-brightness flag the user last sent to the glasses. See
-  /// [setHeadUpMode] for the orchestration model.
+  /// Persist the auto-brightness flag the user last sent to the glasses.
   Future<void> setAutoBrightness(bool auto) async {
     await init();
     final prefs = await SharedPreferences.getInstance();
@@ -329,4 +321,3 @@ class AppSettingsStore extends ChangeNotifier {
     await prefs.setString(key, value);
   }
 }
-

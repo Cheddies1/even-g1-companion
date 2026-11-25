@@ -251,13 +251,11 @@ Data flow:
   -> QuickNoteCaptureService.handleAudioReady()
     -> Proto.quickNoteAck()                   [sends 1e 06 00 <seq> 04 01 to right leg]
     -> decodeLc3Frames (JNI, frameSize=200)   [LC3 -> PCM]
-    -> _writeWav (WAV file in app external storage /quicknote/)
-    -> OpenAiTranscriptionService.transcribe()
-    -> NotesStore.insert()                    [SQLite, raw transcript]
-    -> QuickNoteTidyService.tidy() (async)    [LLM cleanup + classify, returns ({text, category})]
-       -> on success: NotesStore.updateTranscriptClean() + NotesStore.updateCategory()
-       -> on failure: QuickNoteClassifier.classify() [keyword regex fallback, shopping-first]
-                      NotesStore.updateCategory() with fallback category
+    -> _writeWav (temp WAV file, deleted in finally)
+    -> OfficeHubClient.transcribeFile()        [POST /v1/voice/transcribe via hub -> M1 Mac]
+    -> NotesStore.insert()                     [SQLite, raw transcript]
+    -> QuickNoteTidyService.tidy() (async)     [local cleanup + QuickNoteClassifier, returns ({text, category})]
+       -> NotesStore.updateTranscriptClean() + NotesStore.updateCategory()
 ```
 
 Key design decisions:
@@ -289,27 +287,16 @@ Key design decisions:
 #### QuickNoteTidyService
 
 `QuickNoteTidyService` (`lib/services/quick_note_tidy_service.dart`) is a
-singleton that runs an LLM cleanup pass on raw STT transcripts and classifies
-each note into a category.
+singleton that runs a local cleanup and categorisation pass on raw STT
+transcripts.
 
 Design:
-- uses `config.chatModel` (resolves to `gpt-4.1-mini` by default via
-  `AssistantBackendConfig`)
-- system prompt instructs the model to strip fillers, honour self-corrections,
-  preserve specific details, and return a JSON object:
-  `{"text": "cleaned note", "category": "shopping|todo|notes"}`
+- runs completely locally (no external OpenAI call; the shared Office Companion
+  hub does not expose a note-tidying JSON route)
+- trims filler whitespace / normalises punctuation and classifies the note with
+  `QuickNoteClassifier` into `'shopping'`, `'todo'`, or `'notes'` (default)
 - `tidy()` returns a Dart record `({String text, String category})`; the caller
-  writes both fields to `NotesStore` on success
-- `_parseResponse()` parses the JSON; an unrecognised or missing `category`
-  value falls back to `'notes'` rather than failing the whole tidy pass
-- three few-shot anchor pairs are **inlined as Dart constants** (source:
-  `test/fixtures/quicknote/anchor_pairs.json`); they are not loaded at runtime;
-  each assistant turn is JSON-formatted to match the system prompt's instruction
-- `max_completion_tokens = 200` — intentionally independent of
-  `AssistantBackendConfig.maxOutputTokens` (which is tuned for glasses display
-  width, not notes)
-- on any API error or JSON parse failure, falls back to
-  `(text: rawTranscript, category: 'notes')` so the note is never lost
+  writes both fields to `NotesStore`
 - log tag: `QuickNoteTidy`
 
 Known limitation: if the user swipe-deletes a note and taps Undo while the tidy
@@ -322,16 +309,11 @@ transcript and default `'notes'` category. Acceptable for v1.
 
 Categories: `shopping`, `todo`, `notes` (default).
 
-**Primary path — LLM (online):** `QuickNoteTidyService.tidy()` asks the model
-for both cleaned text and category in a single API call. The category is
-persisted to `NotesStore` via `updateCategory()` after the tidy text is saved.
-
-**Fallback path — keyword regex (offline):** `QuickNoteClassifier`
-(`lib/services/quick_note_classifier.dart`) is used when the API is unavailable
-or returns an unparseable response. It applies two compiled regexes in priority
-order — shopping patterns checked first (e.g. `buy`, `pick up`, `grocery`),
-then to-do patterns (e.g. `remember to`, `don't forget`, `schedule`). If
-neither matches, the note lands in `'notes'`. Case-insensitive.
+**Local classifier:** `QuickNoteClassifier`
+(`lib/services/quick_note_classifier.dart`) applies two compiled regexes in
+priority order — shopping patterns checked first (e.g. `buy`, `pick up`,
+`grocery`), then to-do patterns (e.g. `remember to`, `don't forget`,
+`schedule`). If neither matches, the note lands in `'notes'`. Case-insensitive.
 
 **Schema — v1→v2 migration:** a `category TEXT NOT NULL DEFAULT 'notes'`
 column was added to the `notes` table in `NotesStore` schema version 2. The
@@ -428,69 +410,26 @@ Consumers:
   in cradle state as status pills, plus the Display section with brightness
   slider and auto switch
 
-### Chat
+### Chat & Office Assistant
+- [lib/services/office_hub_config.dart](../lib/services/office_hub_config.dart)
+- [lib/services/office_hub_client.dart](../lib/services/office_hub_client.dart)
+- [lib/services/office_conversation_session.dart](../lib/services/office_conversation_session.dart)
+- [lib/services/hub_speech_player.dart](../lib/services/hub_speech_player.dart)
+- [lib/services/glasses_answer_paginator.dart](../lib/services/glasses_answer_paginator.dart)
 - [lib/services/chat_service.dart](../lib/services/chat_service.dart)
-- [lib/services/streaming_render_queue.dart](../lib/services/streaming_render_queue.dart)
-- [lib/services/chat_backend.dart](../lib/services/chat_backend.dart)
-- [lib/services/openai_chat_backend.dart](../lib/services/openai_chat_backend.dart)
-- [lib/services/openai_transcription_service.dart](../lib/services/openai_transcription_service.dart)
-- [lib/services/app_settings_store.dart](../lib/services/app_settings_store.dart)
+- [lib/services/glance_assistant_service.dart](../lib/services/glance_assistant_service.dart)
+- [lib/services/phone_assistant_service.dart](../lib/services/phone_assistant_service.dart)
+- [lib/views/assistant_page.dart](../lib/views/assistant_page.dart)
+- [android/.../service/AudioPlaybackHelper.kt](../android/app/src/main/kotlin/com/eddie/evencompanion/service/AudioPlaybackHelper.kt)
 
-Owns:
-- Chat mode session lifecycle
-- in-memory turn history while Chat mode remains active
-- start / stop / submit flow driven by trusted gestures
-- STT handoff
-- backend request / response handling
-- concise text-state rendering back to the glasses
-- Chat uses the confirmed `0x52` streaming text protocol as its on-glasses
-  conversation surface (`Confirmed`, 2026-05-01).
-  `Proto.startStreamingText()` sends `0x50` (the **dashboard lock** — not
-  display-mode control, corrected 2026-09-08) and the
-  `0x52` init frame. `0x53` keepalive runs every 5 s while the `0x52`
-  surface is active.
-- **Paced streaming via `StreamingRenderQueue`:** Backend chunks are
-  decoupled from display updates. The backend appends raw text to a target
-  buffer; a separate `StreamingRenderQueue` drains that buffer at a paced
-  cadence (2 words every 200 ms, ~450 WPM effective with BLE overhead).
-  Each tick: adds 2 words to the displayed text, wraps with `\n` at
-  43-char word boundaries, keeps only the last 3 lines (matching the
-  firmware's 3 visible rows), and sends line 1 (`\n` marker) + line 2
-  (visible text) via `Proto.sendStreamingLine`. The host manages
-  scrolling — the firmware does NOT auto-scroll. The `wrapText()` static
-  method still exists on `StreamingRenderQueue` for non-queue `0x4E`
-  renders. The queue keeps draining after the backend stream completes
-  until all text is displayed, then signals completion via `onDrained`.
-- **Firmware display characteristics (`Confirmed`, 2026-05-01):** 3
-  visible text rows, ~43 characters per row (proportional font). The
-  firmware wraps at its display width and respects embedded `\n` as line
-  breaks, but does NOT scroll — the host trims to the last 3 lines.
-  Character-wraps mid-word at the display boundary.
-- **Official app line model (`Confirmed`, 2026-05-01):** the official Even
-  Realities app uses only two `0x52` line indices: line 1 as a
-  cursor/status marker (a regular text packet with `\n` content, NOT a
-  special cursor frame), and line 2 for all text content. Every update
-  sends both packets. No confirmed-flag management is needed. The previous
-  multi-line-index approach (lines 1-4 with host-side `TextPainter`
-  wrapping and committed-line buffers) only rendered 1-2 visible lines due
-  to firmware cursor-proximity behaviour.
-- Chat keeps a **display buffer** separate from backend message history.
-  The display buffer is the on-glasses conversation surface (`You:` / `G1:`),
-  with committed wrapped lines. During assistant streaming the queue takes
-  over the glasses display entirely — the user question is shown before
-  streaming (in the "Thinking..." frame) and committed after streaming, but
-  not interleaved with the streaming assistant text. The backend message
-  list remains the source of truth for conversational context.
-- `F5 00` while a Chat reply is merely visible now closes the visible Chat
-  display without discarding the in-memory session. A full Chat session reset
-  still happens on mode switch away from Chat or explicit session teardown.
+All assistant entry points (Chat mode, Glance Quick Ask, Phone Office Assistant, and QuickNote STT) now talk exclusively to the shared **Office Companion hub** on DeepThought (`https://deepthought.tail082c0b.ts.net:9448`, Tailscale device auth, no API keys or bearer tokens). Speech routes through the hub to the M1 Mac (`/v1/voice/transcribe`, `/v1/voice/speak`, `/v1/voice/voices`). Direct OpenAI, Speaches, and Ollama assistant connections have been removed.
 
-Current backend seam:
-- `ChatService` depends on the `ChatBackend` abstraction, not a controller-level hardcoded backend
-- the current v1 implementation uses an OpenAI-compatible backend and OpenAI transcription API
-- runtime backend settings are resolved through `AppSettingsStore` first, then `dart-define` fallbacks
-- the API key is stored locally in secure storage; non-secret overrides use app preferences
-- the backend can be replaced later without rewriting mode ownership
+Key architecture details (full runbook: [office-hub-integration.md](office-hub-integration.md)):
+- **Shared turn engine:** `OfficeConversationSession` owns hub `session_id` continuity, SSE streaming (`POST /v1/converse`, `client.kind: "even"`), `POST /v1/warm`, barge-in cancellation (`POST /v1/converse/cancel`), session teardown (`DELETE /v1/sessions/{id}`), and `finally`-guaranteed temp WAV cleanup. Never retries automatically.
+- **Glasses rendering (`GlassesAnswerPaginator`):** Uses hub sentences as the single source of truth (preserving leading caveats, `summary` labels, and keeping raw `detail` text on the phone). Short replies render on a single full-width `0x4E` screen; multi-page replies render on the tap-enabled `0x4E` surface (`G1TextLayout.evenAiLayoutWidth`, 4 content lines + page footer) paged via `F5 01` L/R routed through `CompanionController`.
+- **Spoken WAV playback:** `HubSpeechPlayer` resolves supported voices from `GET /v1/voice/voices` (currently `Samantha`), keeps at most one `/v1/voice/speak` request in flight at a time so it never contends with itself on the single Mac voice slot, and plays returned `audio/wav` (or `audio/mpeg`) bytes in memory through `AudioPlaybackHelper.kt` (`MediaPlayer` + `MediaDataSource`, no disk writes).
+- **Phone UI (`AssistantPage`):** Provides typed (`mode: "text"` — supporting 10-item lists and consequential Home Assistant scripts) and phone-mic voice (`mode: "voice"`, using `PhoneCaptureRecorder.stopToTemp()` under `cache/assistant-temp/`, never touching `Recordings/Even Companion/`) access with grounding/provenance chips, full `detail` view, Stop/Cancel, and optional glasses mirroring.
+- **Single-mic exclusion:** Enforced across `CaptureService`, `PhoneCaptureService`, `ChatService`, `GlanceAssistantService`, and `PhoneAssistantService`.
 
 ## Quick mode switching
 
@@ -544,19 +483,15 @@ Glasses close path:
   - if something is active on the glasses, close it
   - if the display is idle, do nothing
 
-Current request shaping:
-- the OpenAI-compatible backend applies a glasses-specific system prompt
-- request output is bounded with a max completion token limit
-- response text is also capped locally before being rendered to the glasses
-- the backend now exposes both one-shot and streamed response paths through
-  the `ChatBackend` abstraction; Chat mode uses the streamed path first and
-  falls back to one-shot rendering if needed
-
-Current session-history behaviour:
-- the full in-memory Chat turn list is tracked while Chat mode stays active
-- requests currently send only the most recent history window when the conversation grows beyond a light cap
-- there is no summarisation in this phase
-- the cap is intentionally light-touch so useful follow-up context is preserved for normal conversations
+Current request shaping & session-history behaviour:
+- all prompt shaping, tool routing, and multi-turn memory live in the shared
+  Office Companion hub on DeepThought (`POST /v1/converse`, `client.kind: "even"`)
+- `OfficeConversationSession` reuses the hub `session_id` across turns in Chat
+  mode (reset via `DELETE /v1/sessions/{id}` on mode exit) and keeps an
+  ephemeral 4-minute session in Glance Quick Ask
+- `GlassesAnswerPaginator` lays out the hub's sentences on `0x4E` (single
+  full-width screen or tap-paginated `F5 01` L/R pages), keeping raw `detail`
+  payloads on the phone
 
 Current mode-entry idle displays:
 - `capture`: `Capture ready` / `Tilt up to record` (pushed via `0x4E`)
@@ -571,8 +506,8 @@ Current mode-entry idle displays:
 Glance assistant:
 - while in Glance mode and idle, left-hold enters a lightweight assistant flow without changing mode
 - the firmware owns the listening overlay during hold
-- after release, Flutter reuses the existing OpenAI transcription and backend request path
-- follow-ups use a small in-memory mini-session that expires after roughly 4 minutes of inactivity
+- after release, Flutter reuses `OfficeConversationSession` (`POST /v1/voice/transcribe` -> `POST /v1/converse`) with paginated `0x4E` rendering and optional spoken WAV playback
+- follow-ups use a 4-minute ephemeral hub session (`DELETE /v1/sessions/{id}` on expiry/reset)
 - this mini-session is separate from Chat mode and is not persisted to the Chat log
 
 ## BLE and protocol path
@@ -919,7 +854,7 @@ Chat mode reuse:
 - that temp WAV is used for speech transcription, then deleted
 
 Glance assistant reuse:
-- Glance assistant reuses the same temp-WAV recorder, transcription client, and OpenAI-compatible backend
+- Glance assistant reuses the same temp-WAV recorder (deleted in `finally`), `OfficeConversationSession`, `GlassesAnswerPaginator`, and `HubSpeechPlayer`
 - it deliberately avoids Chat persistence and does not create a `ChatHistoryStore` session
 
 This keeps Capture and Chat on the same proven recorder foundation while allowing different stop/output behaviour.
@@ -929,12 +864,14 @@ This keeps Capture and Chat on the same proven recorder foundation while allowin
 Current phone control surface:
 - [lib/main.dart](../lib/main.dart)
 - [lib/views/home_page.dart](../lib/views/home_page.dart)
+- [lib/views/assistant_page.dart](../lib/views/assistant_page.dart)
 - [lib/views/settings_page.dart](../lib/views/settings_page.dart)
 - [lib/views/recordings_page.dart](../lib/views/recordings_page.dart)
 
 The UI is intentionally simple:
 - a prominent connection/status area that collapses once both legs are healthy
 - mode selector
+- Office Assistant card (opens `AssistantPage`, with an inline global **Spoken responses** toggle, off by default)
 - Notes card (QuickNote — opens `NotesPage`)
 - Recordings card (Capture — opens `RecordingsPage`; positioned between Notes and Chat history)
 - chat log
@@ -942,7 +879,7 @@ The UI is intentionally simple:
 - legacy/demo area separated from the main UX
 
 Settings now own:
-- OpenAI-compatible API key and backend overrides
+- Office Companion Hub URL override, connection test (`whoami` / `healthz`), dynamic Mac voice selection (`GET /v1/voice/voices`), and the global **Spoken responses** toggle (no API keys or bearer tokens)
 - notification filter management
 - firmware-persisted gesture settings (head-up / tilt-up behaviour and
   double-tap behaviour) — two dropdowns wired through
@@ -957,7 +894,7 @@ Settings now own:
   authoritative-settings model described below.
 - permission/setup affordances
 
-The home screen stays focused on day-to-day companion control. Runtime backend configuration now comes from the Settings screen, with `dart-define` retained only as fallback/default input.
+The home screen stays focused on day-to-day companion control. Runtime hub configuration comes from the Settings screen, with `OFFICE_HUB_BASE_URL` `dart-define` retained as build-time default input.
 
 ## Authoritative settings model
 
@@ -998,8 +935,8 @@ Raw `print()` is no longer used anywhere in `lib/`. Every Flutter-side log goes 
 When a `tag` is provided, it is rendered as a `[TAG] ` prefix so logs can be filtered by category in `logcat` / IDE output.
 
 Canonical tags currently in use:
-- `BLE`, `Companion`, `Glance`, `GlanceAssistant`, `Chat`, `ChatBackend`, `Capture`, `Navigate`, `NavigateBmp`, `TiltIntent`, `NotificationPolicy`, `Transport`, `DeviceStatus`, `AppStartup`, `Text`, `BmpUpdate`
-- QuickNote pipeline tags: `QuickNoteCapture` (buffer, capture, auto-sync), `QuickNoteTidy` (LLM tidy pass)
+- `BLE`, `Companion`, `Glance`, `GlanceAssistant`, `Chat`, `OfficeHub`, `OfficeSession`, `HubSpeech`, `PhoneAssistant`, `Capture`, `Navigate`, `NavigateBmp`, `TiltIntent`, `NotificationPolicy`, `Transport`, `DeviceStatus`, `AppStartup`, `Text`, `BmpUpdate`
+- QuickNote pipeline tags: `QuickNoteCapture` (buffer, capture, auto-sync), `QuickNoteTidy` (local tidy + classify pass)
 - probe tags kept distinct from their owning subsystem for targeted filtering: `R21Probe`, `QuickNoteProbe`, `RightHoldProbe`
 - legacy/demo quarantine tags: `Dashboard`, `DashboardBmp`, `EvenAI`, `Features`, `ApiService`, `DeepSeek`, `BmpPage`, `Utils`
 

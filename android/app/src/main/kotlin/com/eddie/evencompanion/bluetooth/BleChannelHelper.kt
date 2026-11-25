@@ -72,6 +72,8 @@ object BleChannelHelper {
         )
         //  Event
         com.eddie.evencompanion.watch.WatchBridge.attach(context, binaryMessenger)
+        com.eddie.evencompanion.service.AudioPlaybackHelper.attach(context, binaryMessenger)
+        com.eddie.evencompanion.service.AssistantDebugBridge.attach(binaryMessenger)
         EventChannel(binaryMessenger, EVENT_BLE_STATUS).setStreamHandler(context)
         EventChannel(binaryMessenger, EVENT_BLE_RECEIVE).setStreamHandler(context)
         EventChannel(binaryMessenger, EVENT_BLE_SPEECH_RECOGNIZE).setStreamHandler(context)
@@ -208,6 +210,9 @@ class BleMethodChannel(
             "startPhoneCapture" -> startPhoneCapture(call, result)
             "stopPhoneCapture" -> stopPhoneCapture(call, result)
             "cancelPhoneCapture" -> cancelPhoneCapture(call, result)
+            "startPhoneTempCapture" -> startPhoneTempCapture(call, result)
+            "stopPhoneTempCapture" -> stopPhoneTempCapture(call, result)
+            "cancelPhoneTempCapture" -> cancelPhoneTempCapture(call, result)
             "hasRecordAudioPermission" -> hasRecordAudioPermission(call, result)
             "requestRecordAudioPermission" -> requestRecordAudioPermission(call, result)
             "listRecordings" -> listRecordings(call, result)
@@ -340,6 +345,28 @@ class BleMethodChannel(
     fun cancelPhoneCapture(call: MethodCall, result: MethodChannel.Result) {
         PhoneCaptureRecorder.cancel()
         PhoneCaptureService.stop(context.applicationContext)
+        result.success(true)
+    }
+
+    /**
+     * Interactive phone-mic capture to a temporary cache WAV (never published
+     * to `Recordings/Even Companion/`). Used only while the app is foregrounded
+     * on the Assistant screen; refuses to start if a saved recording is active.
+     */
+    fun startPhoneTempCapture(call: MethodCall, result: MethodChannel.Result) {
+        if (PhoneCaptureRecorder.isRecording || GlassesCaptureRecorder.isRecording) {
+            result.success(false)
+            return
+        }
+        result.success(PhoneCaptureRecorder.start())
+    }
+
+    fun stopPhoneTempCapture(call: MethodCall, result: MethodChannel.Result) {
+        result.success(PhoneCaptureRecorder.stopToTemp())
+    }
+
+    fun cancelPhoneTempCapture(call: MethodCall, result: MethodChannel.Result) {
+        PhoneCaptureRecorder.cancel()
         result.success(true)
     }
 

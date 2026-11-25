@@ -11,7 +11,9 @@ import 'package:even_companion/services/companion_controller.dart';
 import 'package:even_companion/services/device_status_service.dart';
 import 'package:even_companion/services/glance_service.dart';
 import 'package:even_companion/services/notes_store.dart';
+import 'package:even_companion/services/phone_assistant_service.dart';
 import 'package:even_companion/services/phone_capture_service.dart';
+import 'package:even_companion/views/assistant_page.dart';
 import 'package:even_companion/views/chat_transcript_page.dart';
 import 'package:even_companion/views/features_page.dart';
 import 'package:even_companion/views/notes_page.dart';
@@ -89,6 +91,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     CompanionController.get.addListener(_refreshPage);
     DeviceStatusService.get.addListener(_refreshPage);
+    AppSettingsStore.get.addListener(_refreshPage);
     ChatHistoryStore.get.addListener(_refreshPage);
     NotesStore.get.addListener(_refreshPage);
     PhoneCaptureService.get.addListener(_refreshPage);
@@ -779,6 +782,87 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         page: () => const RecordingsPage(),
       );
 
+  /// Shared Office Companion assistant card with a global toggle for spoken
+  /// responses vs text-only on the glasses.
+  Widget _buildAssistantCard() {
+    final speakReplies = AppSettingsStore.get.officeHubSpeakReplies;
+    final theme = Theme.of(context);
+    return _buildSectionCard(
+      padding: EdgeInsets.zero,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          InkWell(
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
+            onTap: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (context) => const AssistantPage()),
+              );
+            },
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Office Assistant',
+                          style: theme.textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          'Ask or act through the shared Office hub (typed or voice)',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: const Color(0xFF9AB7C8),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Icon(
+                    Icons.chevron_right,
+                    color: Color(0xFF7C8C99),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const Divider(height: 1, color: Color(0xFF1D262E)),
+          SwitchListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 4,
+            ),
+            secondary: Icon(
+              speakReplies
+                  ? Icons.volume_up_rounded
+                  : Icons.volume_off_rounded,
+              color: speakReplies
+                  ? const Color(0xFF6FC4B4)
+                  : const Color(0xFF7C8C99),
+            ),
+            title: const Text('Spoken responses'),
+            subtitle: Text(
+              speakReplies
+                  ? 'On — speak replies aloud (for headphones)'
+                  : 'Off — text only on glasses and phone',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: const Color(0xFF9AB7C8),
+              ),
+            ),
+            value: speakReplies,
+            onChanged: (value) {
+              PhoneAssistantService.get.setSpokenResponsesEnabled(value);
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
   /// The Navigate area: walking regions synced on cartographer.
   Widget _buildRegionsCard() => _buildLinkCard(
         title: 'Walking regions',
@@ -904,6 +988,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(height: 16),
+          _buildAssistantCard(),
+          const SizedBox(height: 16),
           _buildRegionsCard(),
           if (BleManager.get().isConnected) ...[
             const SizedBox(height: 16),
@@ -930,6 +1016,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     scanTimer?.cancel();
     CompanionController.get.removeListener(_refreshPage);
     DeviceStatusService.get.removeListener(_refreshPage);
+    AppSettingsStore.get.removeListener(_refreshPage);
     ChatHistoryStore.get.removeListener(_refreshPage);
     NotesStore.get.removeListener(_refreshPage);
     PhoneCaptureService.get.removeListener(_refreshPage);

@@ -40,28 +40,27 @@ It is intentionally separate from:
   them; the regions page syncs, pins, renames and deletes regions, and a share
   outside every region offers a sync from a phone notification
 
-### Chat
-- voice-driven conversational mode
-- implemented end-to-end; responses streamed word-by-word to the glasses via `0x52` live streaming text (host-managed scrolling, 3 visible rows, ~43 chars/row, paced 2 words/200 ms)
+### Chat & Office Assistant
+- voice-driven conversational mode on glasses plus a phone **Office Assistant** screen (`AssistantPage`)
+- backed by the shared **Office Companion hub** on DeepThought (`https://deepthought.tail082c0b.ts.net:9448`, Tailscale device auth) with speech routed to the M1 Mac (`/v1/voice/transcribe`, `/v1/voice/speak`, `/v1/voice/voices`)
+- answers render on paginated `0x4E` screens (`F5 01` L/R paging when multi-page), with an optional global **Spoken responses** toggle (off by default — text only unless switched on)
 
 ### QuickNote
 - right-temple long-press records audio on-glasses
 - on release, the app receives the notes-list metadata (`0x21`), requests
   the audio stream, receives LC3-encoded chunks, decodes to PCM, writes a
-  WAV file, transcribes via OpenAI Whisper STT, and stores the note in SQLite
-- pipeline is implemented and working end-to-end (2026-05-08 / 2026-05-09)
+  temp WAV file (deleted in `finally`), transcribes via the Office hub's Mac
+  speech route (`POST /v1/voice/transcribe`), and stores the note in SQLite
+- pipeline is implemented and working end-to-end
 - the wire protocol is documented in
   [protocol-reference.md](protocol-reference.md) § "QuickNote protocol family"
-- notes are stored via `NotesStore` (SQLite); a `QuickNoteTidyService` LLM
-  cleanup pass runs asynchronously after the raw transcript is inserted and
-  updates both `transcript_clean` and `category` when complete; if the API is
-  unavailable, a keyword-regex fallback (`QuickNoteClassifier`) classifies the
-  note into `shopping`, `todo`, or `notes` (default)
+- notes are stored via `NotesStore` (SQLite); `QuickNoteTidyService` runs a
+  local cleanup and categorisation pass (`QuickNoteClassifier`) asynchronously
+  after the raw transcript is inserted and updates `transcript_clean` and
+  `category` into `shopping`, `todo`, or `notes` (default)
 - **auto-categorisation:** every captured note is automatically assigned to one
-  of three categories — `Shopping`, `To Do`, or `Notes`. Classification is
-  performed by the same LLM tidy call (single API round-trip returns both
-  cleaned text and category as JSON); `QuickNoteClassifier` is used as an
-  offline fallback
+  of three categories — `Shopping`, `To Do`, or `Notes` — by
+  `QuickNoteClassifier` locally (no external OpenAI call)
 - **notes UI is live:** `NotesPage` (`lib/views/notes_page.dart`) shows three
   tabs — `Shopping`, `To Do`, `Notes` — each with a badge showing the count of
   active notes in that category. Swipe-to-delete (undo snackbar), active/done
@@ -233,12 +232,12 @@ It deliberately does not use the bitmap dashboard path because text is much fast
 - does not switch into Chat mode
 - uses the firmware-native listening overlay during left-hold
 - on release, the app:
-  - finalises the temp WAV
-  - transcribes speech via the configured OpenAI transcription API
-  - shows a short transcript preview
-  - shows `Thinking...`
-  - renders the assistant response
-  - clears the response after a short timeout
+  - finalises the temp WAV (always deleted in `finally`)
+  - transcribes speech via the Office Companion hub (`POST /v1/voice/transcribe` -> M1 Mac)
+  - streams the reply from `POST /v1/converse` (`mode: "voice"`, `client.kind: "even"`) with live status cards (`Transcribing...`, `Checking <source>...`, `Thinking...`)
+  - renders paginated `0x4E` pages (`F5 01` L/R paging when multi-page; `F5 00` cancels or closes)
+  - speaks the reply aloud via Mac WAV synthesis only when the global **Spoken responses** toggle is enabled (off by default)
+  - clears single-page responses after a short timeout (or keeps multi-page replies open while paging)
 
 ### Glance assistant context model
 
@@ -512,153 +511,46 @@ glasses-side lifecycle owner, `NavCardSession`
 - Fallback depends on how stable Google Maps notification updates are on the
   real phone/device configuration.
 
-## Chat mode
+## Chat mode & Office Assistant
 
-Chat mode is now a working v1 feature.
+Chat mode, Glance Quick Ask, QuickNote speech-to-text, and the phone **Office Assistant** screen all share the **Office Companion hub** on DeepThought (`https://deepthought.tail082c0b.ts.net:9448`) with Mac speech routing (`Samantha` WAV synthesis and Mac Whisper transcription). Full contract mapping, verification evidence, and rollback instructions live in [office-hub-integration.md](office-hub-integration.md).
 
-### Gesture flow
+### Gesture flow (glasses Chat mode)
 
-- entering Chat mode creates a fresh in-memory session
-- idle state shows `Chat ready` / `Tilt up to talk`
-- tilt up starts listening from the glasses mic after a short `500ms` intent gate
-- tilt down stops capture and submits what was said
-- once the transcript is available, Chat enters the `0x52` conversation
-  surface
-- the transcribed user question and a `G1: Thinking...` placeholder are
-  shown via `0x4E` while waiting for the backend
-- when the assistant reply starts streaming, the render queue takes over
-  the glasses display via a fresh `0x52` surface and sends the reply word
-  by word (line 1 `\n` marker + line 2 growing text; host-managed
-  scrolling keeps the last 3 lines visible)
-- follow-up turns continue in the same session while Chat mode stays active
-- leaving Chat mode resets and discards the session
-- `F5 00` / close-active while a reply is visible now clears only the visible
-  Chat display and returns Chat to a ready state; it does not discard the
-  in-memory conversation history
+- entering Chat mode warms the hub (`POST /v1/warm`) and shows `Chat ready` / `Tilt up to talk`
+- tilt up starts listening from the glasses mic (after the `500ms` intent gate, subject to single-mic exclusion)
+- tilt down stops capture to a temp WAV (always deleted in `finally`), transcribes via `POST /v1/voice/transcribe`, and streams the reply via `POST /v1/converse` (`mode: "voice"`, `client.kind: "even"`)
+- live status cards show `Transcribing...`, `Waiting for hub...`, `Warming model...`, `Checking <source>...`, or `Thinking...`
+- hub sentences are paginated for the G1 via `GlassesAnswerPaginator`: concise answers show on one full-width `0x4E` screen; multi-page answers open on the tap-enabled `0x4E` surface where right single tap (`F5 01` R) advances and left single tap (`F5 01` L) goes back
+- spoken WAV playback plays each sentence's `speak` text sequentially on the phone speaker/earbuds when enabled in Settings
+- follow-up turns reuse the hub's `session_id` while Chat mode stays active (and for 4 minutes in Glance Quick Ask)
+- `F5 00` (double tap) cancels an in-flight turn (`POST /v1/converse/cancel`) and stops audio playback immediately, or closes the visible reply while keeping the session open
+- leaving Chat mode resets and forgets the hub session (`DELETE /v1/sessions/{id}`)
 
-### Current implementation
+### Phone Office Assistant (`AssistantPage`)
 
-- glasses mic audio is captured through the existing native recorder path
-- Chat uses a temporary WAV output rather than Capture's saved-public-recording path
-- the WAV is transcribed through the configured OpenAI transcription API
-- the transcript plus in-memory conversation history are sent to the configured
-  chat backend
-- the visible Chat surface is displayed via `0x52` streaming text
-  (`Confirmed`, 2026-05-01):
-  - `0x50` (dashboard lock — not display-mode control, corrected 2026-09-08)
-    + `0x52` init before the first streamed frame
-  - `0x53` keepalive sent every 5 s while the `0x52` surface is active
-  - non-streaming renders (user turn, Thinking) use `0x4E` text blocks
-- assistant reply rendering is paced by a `StreamingRenderQueue`:
-  - backend chunks only append to a target text buffer
-  - the queue drains 2 words every 200 ms (~450 WPM effective with BLE
-    overhead)
-  - each tick: adds 2 words to displayed text, wraps with `\n` at 43-char
-    word boundaries, keeps only the last 3 lines (matching the firmware's
-    3 visible rows), sends line 1 (`\n` marker) + line 2 (visible text)
-  - scrolling is host-managed — the firmware does NOT auto-scroll; the
-    host trims the oldest line when a 4th line wraps
-  - the queue keeps draining after the backend stream completes until
-    all text is displayed, then signals completion via `onDrained`
-- the visible Chat surface is now a trimmed conversation buffer separate from
-  backend history, using compact labels (`You:` / `G1:`) and preserving recent
-  turns across follow-up questions while Chat mode remains active
-- if streaming is unavailable or fails before a visible streamed reply is on
-  screen, Chat can still fall back to the older `0x4E` text path
+- accessible from the Home screen's **Office Assistant** card (works with or without glasses)
+- supports typed questions (`mode: "text"`, unlocking 10-item lists and consequential Home Assistant scripts) and phone push-to-talk (`mode: "voice"`, writing temp WAVs only under `cache/assistant-temp/`, never `Recordings/Even Companion/`)
+- displays hub grounding, source provenance/ages, full screen-only `detail` payloads (such as T3 agent messages), Stop/Cancel control, WAV replay, and optional glasses mirroring
 
-### Response shaping and limits
+### Configuration
 
-- the backend uses a smart-glasses-specific system prompt
-- responses are biased toward short, practical, high-signal answers
-- output tokens are capped at the backend request level
-- response characters are also capped locally before display as a second safety rail
-- session history is only lightly capped to the most recent messages if it grows unusually large
-- there is no summarisation in this phase
-- the current OpenAI-compatible integration requests streamed output; a paced
-  `StreamingRenderQueue` smooths coarse provider chunks into a readable
-  word-by-word typewriter effect on the glasses
-
-### Current configuration
-
-Chat mode now prefers a runtime OpenAI-compatible configuration saved inside the app.
-
-Current practical flow:
-- install one APK
-- open `Settings > API / Assistant`
-- save an API key locally on device
-- optionally save base URL, chat model, and transcription model overrides
-
-Persistence:
-- the API key is stored locally in secure storage
-- the optional non-secret overrides are stored locally in app preferences
-- both persist across restarts and normal upgrades
-
-Fallback behaviour:
-- runtime values override build-time defaults
-- blank runtime fields fall back to `dart-define` values if they exist
-- if no valid API key exists anywhere, Chat and the Glance assistant fail with the same `API key issue` style messaging as before
-
-Known-good fallback examples:
-
-```powershell
-flutter run --dart-define="OPENAI_API_KEY=sk-..."
-flutter build apk --release --dart-define="OPENAI_API_KEY=sk-..."
-```
-
-Important:
-- use the raw key value
-- do not wrap the key in square brackets
-
-Optional defines:
-
-```powershell
---dart-define="CHAT_API_BASE_URL=https://api.openai.com/v1"
---dart-define="CHAT_MODEL=gpt-4.1-mini"
---dart-define="CHAT_TRANSCRIPTION_MODEL=gpt-4o-mini-transcribe"
---dart-define="CHAT_TRANSCRIPTION_LANGUAGE=en"
---dart-define="CHAT_MAX_OUTPUT_TOKENS=220"
---dart-define="CHAT_MAX_RESPONSE_CHARS=900"
---dart-define="CHAT_MAX_HISTORY_MESSAGES=16"
-```
+- default hub URL: `https://deepthought.tail082c0b.ts.net:9448` (overridable in `Settings > Office Companion Hub` or `--dart-define="OFFICE_HUB_BASE_URL=..."`)
+- authentication uses Tailscale Serve device authorisation (`GET /v1/whoami`); no API key or bearer token is configured or sent
+- supported voices are fetched dynamically from `GET /v1/voice/voices` (currently `Samantha`); spoken replies are controlled by a global **Spoken responses** toggle (**off by default** — text only on glasses and phone) on the Home screen, Office Assistant bar, and Settings
 
 ### Failure handling
 
-Current short on-glasses failure messages:
-- no speech / empty transcript:
-  - `Didn't catch that`
-- transcription auth failure:
-  - `API key issue`
-- transcription timeout:
-  - `Transcription timed out`
-- transcription network failure:
-  - `Network problem`
-- generic transcription failure:
-  - `Transcription failed`
-- backend auth failure:
-  - `API key issue`
-- backend timeout:
-  - `Request timed out`
-- backend network failure:
-  - `Network problem`
-- generic backend or flow failure:
-  - `Something went wrong`
-
-Richer technical detail is kept in app logs rather than dumped into the glasses display.
-
-### Current caveats
-
-- Chat mode depends on network reachability and a valid API key
-- long conversations are lightly windowed if they exceed the recent-history cap
-- the `0x52` render path is fully working (`Confirmed`, 2026-05-01):
-  host-managed scrolling (43 chars/row, 3 visible rows, 2 words/tick at
-  200 ms); long-answer behaviour confirmed — oldest line is trimmed as new
-  content wraps
-- during assistant streaming the glasses show only the assistant reply
-  (all on line 2), not the user question as context
-- the user question is visible during the "Thinking..." phase and again
-  in the final committed view after streaming completes
-- there is no spoken TTS reply in this phase
-- there is no consumer ChatGPT account linking in this phase
+Short on-glasses failure messages (never auto-retried, no hidden fallback to DeepThought speech):
+- no speech / empty transcript: `Didn't catch that`
+- Mac speech busy (`429`): `Mac speech busy / Try again shortly`
+- Hub busy (`429`): `Hub busy / Try again shortly`
+- Mac speech offline (`503 speech_unavailable`): `Mac speech offline`
+- Hub model offline (`503 brain_unavailable`): `Hub model offline`
+- Unauthorised (`401`/`403`): `Device not authorised / Check hub settings`
+- Hub unreachable: `Office hub unreachable`
+- Timeout: `Speech timed out` / `Hub timed out`
+- Cancelled: `Cancelled`
 
 ## Quick mode switching
 
@@ -984,5 +876,4 @@ This supports:
 - some notification sources/messages still need smarter formatting
 - Capture mode stop/save semantics and recordings-list behaviour need continued real-world validation
 - Navigate: walking navigator needs longer live walks; the Google Maps fallback path needs a device test after its rewrite
-- Chat mode still needs broader real-world testing for latency, retries, and edge-case error handling
-- Chat `0x52` streaming is confirmed working (host-managed scrolling, 43 chars/row, 3 rows, 200 ms pacing); follow-up turn rendering still benefits from broader real-world observation
+- Chat / Office Assistant: migrated to the shared Office Companion hub with paginated `0x4E` replies and optional Mac WAV playback (device-confirmed 2026-11-25); continue observing edge-case busy/offline recovery and multi-turn follow-ups in daily use

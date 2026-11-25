@@ -27,12 +27,12 @@ Distinction: QuickNote is "remember something fast" (single note, right-hold). C
 
 Working well:
 - Glance mode is a real daily-use feature
-- Chat mode works end-to-end with local whisper-server STT (deepthought) + OpenAI assistant responses, paced `0x52` streaming, host-managed scrolling
+- Chat mode, Glance Quick Ask, and the phone **Office Assistant** (`AssistantPage`) run end-to-end against the shared **Office Companion hub** on DeepThought (`https://deepthought.tail082c0b.ts.net:9448`, Tailscale device auth) with speech routed to the M1 Mac (`/v1/voice/transcribe`, `/v1/voice/speak`, `/v1/voice/voices`), paginated `0x4E` glasses rendering (`F5 01` L/R paging), and a global **Spoken responses** toggle (off by default); device-confirmed 2026-11-25
 - Glance tap paging (2026-11-06): tilt-up opens the carousel on the tap-enabled `0x4E` surface; right tap next, left tap back, double tap closes; device-verified
 - Navigate mode runs on the firmware `0x0a` card via `NavCardSession` (phase 6, device-verified 2026-11-07 on the walking navigator): packet-built boot, master-last maps, 5 s master SYNC keepalive with echo liveness, reconnect re-boot, ARRIVED/EXIT. Main path is the walking navigator (Google Maps share); the Google Maps notification fallback (blank maps, built-in arrow, TRIP_STATUS only) is rewritten but not yet device-tested
 - Region sync (2026-11-07, [plans/region-sync.md](plans/region-sync.md)): multi-region `cartographer`, regions page, background builds with notifications, and a sync offer when a shared walk falls outside every region. Pinned: home and Prague
 - Quick mode switching works from app UI and persistent notification
-- Right-hold QuickNote: full pipeline live (gesture → LC3 decode → WAV → Whisper STT → GPT-4.1-mini tidy → local notes store → in-app UI). Phone-side keyboard add also live (FAB → category chips → multi-line text → same store); device-verified 2026-05-19.
+- Right-hold QuickNote: full pipeline live (gesture → LC3 decode → temp WAV deleted in `finally` → Office hub Mac STT → local tidy & `QuickNoteClassifier` → local notes store → in-app UI). Phone-side keyboard add also live (FAB → category chips → multi-line text → same store); device-verified 2026-05-19.
 - Per-leg link keepalive (`0x25` sub 4 is teleprompter app-sync, not a true heartbeat; the firmware needs any write within 30 s), independent per-leg start, parallel sends; reconnect logic exists
 - Battery + wear state ingested and displayed (home screen pills, Glance HUD)
 - Brightness slider + auto toggle (push side)
@@ -216,6 +216,14 @@ Nothing in flight. The walking navigation work (plan phases 1-6 and region sync)
 
 ## Backlog — Unprioritised
 
+### office-shared-hub: Use the same assistant as the office companion
+
+- **Status**: Done & device-verified (2026-11-24 / 2026-11-25)
+- **Direction (2026-11-24)**: Eddie does not currently use the separate live voice companion. Its assistant interface moved to the Office Companion hub (`https://deepthought.tail082c0b.ts.net:9448`) so every supported Office question/action is equally available on Even Companion. Reuses that endpoint, capabilities, Tailscale device authorisation and Mac speech workers (`POST /v1/voice/transcribe`, `POST /v1/voice/speak`, `GET /v1/voice/voices`). Direct OpenAI, Speaches and Ollama assistant connections were removed.
+- **Scope**: Chat mode, Glance Quick Ask, new phone Office Assistant screen (`AssistantPage`), QuickNote STT, Settings, and a global **Spoken responses** toggle (default OFF — text only on glasses/phone; switch on from Home, Office Assistant, or Settings when wearing headphones). Preserves BLE ownership, single-mic exclusion, Capture/Phone recording (`Recordings/Even Companion/` + Syncthing), and Navigate. QuickNote tidy now runs locally (`QuickNoteClassifier`) because the hub has no note-tidying route.
+- **Verification**: 120 Dart unit tests pass, Kotlin JVM tests pass, `flutter analyze` clean on all touched Dart files, debug APK installed on Eddie's S24 Ultra (`R3CX80KYJBX`) and confirmed working end-to-end on device with the G1 glasses (2026-11-25). Also resolved `stt-temp-wav-leak-on-failure` across Chat, Quick Ask, Phone Assistant, and QuickNote via `finally`-guaranteed temp WAV deletion.
+- **Owning docs**: [Office hub integration](office-hub-integration.md), [Office hub contract](../../office-companion/docs/hub-contract.md), [Office backlog](../../office-companion/BACKLOG.md).
+
 ### capture-meeting-cue-cards: Prepared meeting points attached to a recording
 
 - **Status**: Backlog
@@ -263,13 +271,12 @@ Nothing in flight. The walking navigation work (plan phases 1-6 and region sync)
 - **Later candidate**: cue-question-to-transcript matching from `capture-meeting-cue-cards`, with evidence links and unanswered questions retained. No new general-purpose personal-memory service is required.
 
 ### stt-temp-wav-leak-on-failure: Temp WAV not deleted when transcription fails
-- **Status**: Backlog
+- **Status**: Done (2026-11-24, shipped with `office-shared-hub`)
 - **Priority**: Low
-- **Context**: `GlanceAssistantService._deleteTempFile(filePath)` is only called after `_transcriptionService.transcribe(filePath)` returns successfully (`lib/services/glance_assistant_service.dart:146`). Every catch handler returns without deleting, so a failed transcription leaves its WAV in `cache/chat-temp/` permanently. Confirmed on device 2026-09-08: a 310 KB `chat_20260907_161352.wav` from the previous day's failed Quick Ask was still present and was removed by hand. Chat mode and QuickNote share `OpenAiTranscriptionService` and should be checked for the same gap. Fixing this means a failed transcription cleans up its temp WAV, so repeated failures cannot grow the app's cache without bound.
+- **Context**: `GlanceAssistantService._deleteTempFile(filePath)` was previously only called after transcription returned successfully. During the `office-shared-hub` migration, `OfficeConversationSession` and `QuickNoteCaptureService` were updated to delete temporary WAV files unconditionally inside `finally` blocks without masking the original error, covered by `test/services/office_conversation_session_test.dart`.
 - **Acceptance**:
-  - [ ] Temp WAV is deleted on the failure paths as well as the success path, in Quick Ask, Chat mode and QuickNote.
-  - [ ] Deletion cannot mask the original error - the exception still propagates and still logs.
-- **Notes**: Android will reclaim the cache directory under pressure, so this is untidiness rather than a real leak, but it grows silently and the files are user audio. Surfaced while diagnosing the OpenAI 429 - the orphaned WAV is actually what proved the capture pipeline was healthy and the fault was the HTTP call, so the behaviour has some accidental diagnostic value worth preserving deliberately if anyone fancies a debug-only retention flag.
+  - [x] Temp WAV is deleted on the failure paths as well as the success path, in Quick Ask, Chat mode, Phone Assistant, and QuickNote.
+  - [x] Deletion cannot mask the original error - the exception still propagates and still logs.
 
 ### quicknote-manual-add-voice: QuickNote — voice add from the phone app (nice-to-have)
 - **Status**: Backlog

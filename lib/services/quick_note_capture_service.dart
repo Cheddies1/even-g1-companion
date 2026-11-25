@@ -5,14 +5,15 @@ import 'dart:typed_data';
 import 'package:even_companion/ble_manager.dart';
 import 'package:even_companion/services/app_log.dart';
 import 'package:even_companion/services/notes_store.dart';
-import 'package:even_companion/services/openai_transcription_service.dart';
+import 'package:even_companion/services/office_hub_client.dart';
 import 'package:even_companion/services/proto.dart';
 import 'package:even_companion/services/quick_note_classifier.dart';
 import 'package:even_companion/services/quick_note_tidy_service.dart';
 
 /// Receives a flushed QuickNote audio payload from the BLE layer, decodes it
-/// from LC3 to PCM via the native JNI decoder, transcribes via OpenAI Whisper,
-/// and stores the result in [NotesStore] with async GPT tidy and classification.
+/// from LC3 to PCM via the native JNI decoder, transcribes via the shared
+/// Office Companion hub (`POST /v1/voice/transcribe`), and stores the result
+/// in [NotesStore] with local cleanup and classification.
 class QuickNoteCaptureService {
   QuickNoteCaptureService._();
 
@@ -83,7 +84,7 @@ class QuickNoteCaptureService {
         continue;
       }
 
-      final fileName = '${timestamp}_${uidHex}.wav';
+      final fileName = '${timestamp}_$uidHex.wav';
       final wavPath = '$outputDir/$fileName';
       try {
         await _writeWav(wavPath, pcm);
@@ -113,32 +114,39 @@ class QuickNoteCaptureService {
     await _transcribeAndStore(successWavPath, noteUid);
   }
 
-  /// Transcribes [wavPath] via OpenAI Whisper, inserts into [NotesStore],
-  /// then asynchronously tidies the raw transcript and updates the row.
+  /// Transcribes [wavPath] via the shared Office Companion hub
+  /// (`POST /v1/voice/transcribe`), inserts into [NotesStore], then cleans and
+  /// classifies the note locally. Always deletes [wavPath] in `finally`.
   Future<void> _transcribeAndStore(String wavPath, Uint8List noteUid) async {
     final createdAt = DateTime.now().millisecondsSinceEpoch;
 
-    // Step 1: Transcribe the WAV.
+    // Step 1: Transcribe the WAV through the Office hub (Mac voice queue).
     String? rawTranscript;
     String? error;
     try {
-      final stt = OpenAiTranscriptionService();
-      rawTranscript = await stt.transcribe(wavPath);
+      final result = await OfficeHubClient.get.transcribeFile(wavPath);
+      rawTranscript = result.text;
       AppLog.info(
-        '${DateTime.now()} STT result: "${rawTranscript.length > 80 ? '${rawTranscript.substring(0, 80)}...' : rawTranscript}"',
+        '${DateTime.now()} STT result: chars=${rawTranscript.length} model=${result.model}',
         tag: _tag,
       );
-    } on ChatTranscriptionException catch (e) {
-      AppLog.error('${DateTime.now()} STT failed: $e', tag: _tag);
-      error = e.message;
+    } on HubException catch (e) {
+      AppLog.error(
+        '${DateTime.now()} STT failed: code=${e.code} http=${e.statusCode}',
+        tag: _tag,
+      );
+      error = e.speakable ?? e.message;
     } catch (e) {
       AppLog.error('${DateTime.now()} STT unexpected error: $e', tag: _tag);
-      error = e.toString();
+      error = 'Transcription failed';
+    } finally {
+      // Always delete the temporary WAV — even when STT fails.
+      try {
+        await File(wavPath).delete();
+      } catch (_) {}
     }
 
     // Step 2: Insert into NotesStore immediately (raw transcript visible in UI).
-    // Use the keyword classifier for an initial category. The async tidy step
-    // will overwrite this with the LLM-classified value if it succeeds.
     final initialCategory = QuickNoteClassifier.classify(rawTranscript ?? '');
     final noteId = await NotesStore.get.insert(
       createdAt: createdAt,
@@ -154,12 +162,7 @@ class QuickNoteCaptureService {
       tag: _tag,
     );
 
-    // Step 3: Delete the temporary WAV — no longer needed after STT.
-    try {
-      await File(wavPath).delete();
-    } catch (_) {}
-
-    // Step 4: If raw transcript exists, tidy it asynchronously.
+    // Step 3: If raw transcript exists, tidy and classify locally.
     if (rawTranscript != null && rawTranscript.isNotEmpty) {
       _tidyAsync(noteId, rawTranscript);
     }

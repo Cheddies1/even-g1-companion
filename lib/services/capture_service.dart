@@ -2,6 +2,9 @@ import 'dart:async';
 
 import 'package:even_companion/ble_manager.dart';
 import 'package:even_companion/services/app_log.dart';
+import 'package:even_companion/services/chat_service.dart';
+import 'package:even_companion/services/glance_assistant_service.dart';
+import 'package:even_companion/services/phone_assistant_service.dart';
 import 'package:even_companion/services/phone_capture_service.dart';
 import 'package:even_companion/services/proto.dart';
 import 'package:even_companion/services/text_service.dart';
@@ -64,9 +67,12 @@ class CaptureService {
     // leave two sessions writing separate PCM files with two disagreeing
     // HUDs. Refuse instead. Mirrors the same check in
     // PhoneCaptureService.startRecording.
-    if (PhoneCaptureService.get.isRecording) {
+    if (PhoneCaptureService.get.isRecording ||
+        PhoneAssistantService.get.isListening ||
+        ChatService.get.isListening ||
+        GlanceAssistantService.get.isListening) {
       AppLog.info(
-        '${DateTime.now()} start refused - phone recording active',
+        '${DateTime.now()} start refused - another mic session is active',
         tag: 'Capture',
       );
       return false;

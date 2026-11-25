@@ -24,11 +24,20 @@ generic SDK or cross-device release.
   `cartographer` route bundles, started by a Google Maps share; the Google Maps
   notification card is the fallback. Plan:
   [docs/plans/navigate-v1-cartographer.md](docs/plans/navigate-v1-cartographer.md)
-- `chat` - voice loop, paced `0x52` streaming
+- `chat` - multi-turn voice loop on the shared Office Companion hub with
+  paginated `0x4E` glasses rendering (single-tap `F5 01` paging when multi-page)
+  and optional spoken WAV playback (`AudioPlaybackHelper.kt`). Phone-side
+  **Office Assistant** (`AssistantPage`) provides typed (`mode: "text"`) and
+  phone-mic voice access to all Office capabilities
 
-Speech-to-text is the self-hosted Speaches `whisper-server` on `deepthought`
-(`http://deepthought:56478/v1`) over Tailscale: unauthenticated, no bearer, no
-OpenAI fallback by choice. The reasoning call goes to OpenAI.
+Assistant reasoning and interactive speech go through the shared **Office
+Companion hub** on `deepthought` (`https://deepthought.tail082c0b.ts.net:9448`,
+Tailscale device authorisation, no bearer token): reasoning stays on DeepThought
+and speech routes via Hatchet to the M1 Mac (`/v1/voice/transcribe`,
+`/v1/voice/speak`, `/v1/voice/voices`, currently WAV using `Samantha`). Do not
+connect Even directly to OpenAI, Speaches or Ollama. Contract:
+`../office-companion/docs/hub-contract.md`; integration and rollback notes:
+[docs/office-hub-integration.md](docs/office-hub-integration.md).
 Walking-nav route bundles come from `cartographer` on deepthought
 (`https://deepthought.tail082c0b.ts.net:9446/v1/route`, tailnet only, Codex-owned); schema in
 [docs/cartographer-contract.md](docs/cartographer-contract.md).
@@ -141,6 +150,11 @@ T3 thread alerts (debug): `am broadcast -p com.eddie.evencompanion -a com.eddie.
 [docs/t3-relay-contract.md](docs/t3-relay-contract.md)); an empty `url` does not survive `adb shell`, pass the full URL.
 Plan: [docs/plans/t3-notifications.md](docs/plans/t3-notifications.md).
 
+Office hub assistant (debug): `am broadcast -p com.eddie.evencompanion -a com.eddie.evencompanion.OFFICE_ASK
+--es cmd whoami|voices|ask|ask_wav|speak|cancel|reset|set_url [--es text "..."] [--es wav <path>]
+[--es mode voice|text] [--es target phone|chat|quickask] [--ez speak true|false] [--ez glasses true|false]`;
+logcat `G1Office` and `G1Audio`. See [docs/office-hub-integration.md](docs/office-hub-integration.md).
+
 GPS trace recorder (debug): `am broadcast ... -a com.eddie.evencompanion.GPS_TRACE --es cmd
 start|stop`, app foregrounded to start; CSVs hold real coordinates, keep them in gitignored
 `logs/gps/`. See [docs/FINDINGS-screen-off-gps.md](docs/FINDINGS-screen-off-gps.md).
@@ -163,13 +177,18 @@ reboot it needs USB `adb tcpip 5555` first).
   regions in `walknav/region_*.dart` + `service/RegionSync.kt` (WorkManager job poller)
 - `lib/services/g1_text_layout.dart` - pixel-accurate `0x4E` wrapping from the
   firmware glyph-width table
-- `lib/services/streaming_render_queue.dart` - paced `0x52` queue for Chat
+- `lib/services/office_hub_config.dart`, `office_hub_client.dart`,
+  `office_conversation_session.dart`, `hub_speech_player.dart`,
+  `glasses_answer_paginator.dart`, `phone_assistant_service.dart` - shared
+  Office Companion hub client, SSE turn lifecycle, Mac WAV speech playback,
+  paginated G1 rendering, and phone Assistant controller
 - `lib/services/app_settings_store.dart`, `app_log.dart`
-- `lib/views/` - home, settings, recordings pages
+- `lib/views/` - home, assistant, settings, recordings pages
 - `android/.../bluetooth/BleManager.kt` - GATT lifecycle, write queues, probe;
   `BleChannelHelper.kt` - platform channel incl. recordings methods
 - `android/.../service/` - foreground services, `GlassesCaptureRecorder.kt`,
-  `PhoneCaptureRecorder.kt`, `WavRecordingStore.kt` (shared WAV + MediaStore)
+  `PhoneCaptureRecorder.kt`, `WavRecordingStore.kt` (shared WAV + MediaStore),
+  `AudioPlaybackHelper.kt` (in-memory WAV/MP3 playback), `AssistantDebugBridge.kt`
 - `android/app/src/main/cpp/liblc3.cpp` - LC3 decode
 
 Architecture: [docs/current-architecture.md](docs/current-architecture.md).
@@ -193,8 +212,10 @@ Architecture: [docs/current-architecture.md](docs/current-architecture.md).
 - `CaptureService` is not a `ChangeNotifier`; UI reading it refreshes only via
   `CompanionController.notifyListeners()`. New capture entry points must go
   through the controller
-- one assistant backend (OpenAI). Hermes and `ChatBackendRouter` were removed
-  on 2026-09-07; do not reintroduce a selectable backend without a use case
+- one assistant backend: the shared Office Companion hub on DeepThought
+  (`https://deepthought.tail082c0b.ts.net:9448`). Do not add a separate
+  assistant, duplicate hub prompts/tools, or connect directly to OpenAI,
+  Speaches or Ollama
 - preserve working BLE scan/connect/pairing and protocol framing
 - the notification listener and foreground service are core foundations
 - the BMP pipeline stays in the codebase (do not delete)

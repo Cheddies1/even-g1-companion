@@ -176,14 +176,21 @@ intended as a general-purpose product.
   Routing works inside synced regions, managed from the Regions page. With
   no shared trip, live Google Maps navigation notifications drive the card
   as a fallback.
-- `Chat`: voice loop. Tilt up to start listening, tilt down to submit; the
-  transcript goes to an OpenAI-compatible backend and the reply streams back
-  word by word on `0x52`. Follow-up turns share an in-memory session while
-  Chat mode stays active.
+- `Chat`: multi-turn voice loop backed by the shared **Office Companion hub**
+  on `deepthought` (`https://deepthought.tail082c0b.ts.net:9448`, Tailscale
+  device auth; speech routed via Hatchet to the M1 Mac). Tilt up to start
+  listening, tilt down to submit; answers render on paginated `0x4E` screens
+  (single-tap `F5 01` paging when multi-page), with an optional global
+  **Spoken responses** toggle (off by default — text only unless switched on,
+  e.g. when wearing headphones). Follow-up turns reuse the hub `session_id`
+  while Chat mode stays active. A phone-side **Office Assistant** screen
+  (`AssistantPage`) also exposes typed (`mode: "text"`) and phone-mic voice
+  access to all Office capabilities without needing the glasses.
 
 QuickNote (right long-press) runs in every mode: the app pulls the LC3 audio,
-decodes it to WAV, transcribes it, tidies and categorises it, and files it in
-a Notes page with Shopping / To Do / Notes tabs.
+decodes it to WAV, transcribes it through the Office hub's Mac speech route,
+tidies and categorises it locally, and files it in a Notes page with
+Shopping / To Do / Notes tabs.
 
 ### Trusted glasses interaction model
 
@@ -252,11 +259,13 @@ Key pieces:
   gesture routing)
 - native dual-BLE Even G1 connection handling with per-leg write queues
 - pixel-accurate `0x4E` text layout from the firmware glyph-width table
-- paced `0x52` streaming queue for Chat
+  (including paginated single-tap `0x4E` replies for Chat and Quick Ask)
 - shared `0x0a` nav card lifecycle for both Navigate paths
 - Android notification listener and foreground companion service
-- native glasses-mic audio decode path (LC3 → PCM)
-- self-hosted speech-to-text plus an OpenAI chat backend
+- native glasses-mic audio decode path (LC3 → PCM) and in-memory WAV/MP3
+  speech playback (`AudioPlaybackHelper.kt`)
+- shared Office Companion hub client for reasoning on DeepThought and speech
+  on the M1 Mac (Tailscale device auth, no API keys)
 
 ### Project structure
 
@@ -273,10 +282,13 @@ Important Flutter files:
 - [lib/services/nav_card_session.dart](lib/services/nav_card_session.dart)
 - [lib/services/walknav/](lib/services/walknav/)
 - [lib/services/chat_service.dart](lib/services/chat_service.dart)
-- [lib/services/streaming_render_queue.dart](lib/services/streaming_render_queue.dart)
+- [lib/services/office_hub_config.dart](lib/services/office_hub_config.dart)
+- [lib/services/office_hub_client.dart](lib/services/office_hub_client.dart)
+- [lib/services/office_conversation_session.dart](lib/services/office_conversation_session.dart)
+- [lib/services/glasses_answer_paginator.dart](lib/services/glasses_answer_paginator.dart)
+- [lib/services/hub_speech_player.dart](lib/services/hub_speech_player.dart)
+- [lib/services/phone_assistant_service.dart](lib/services/phone_assistant_service.dart)
 - [lib/services/g1_text_layout.dart](lib/services/g1_text_layout.dart)
-- [lib/services/openai_chat_backend.dart](lib/services/openai_chat_backend.dart)
-- [lib/services/openai_transcription_service.dart](lib/services/openai_transcription_service.dart)
 - [lib/services/device_status_service.dart](lib/services/device_status_service.dart)
 - [lib/services/recordings_service.dart](lib/services/recordings_service.dart)
 - [lib/services/app_settings_store.dart](lib/services/app_settings_store.dart)
@@ -292,6 +304,8 @@ Important Android / native files:
 - [android/app/src/main/kotlin/com/eddie/evencompanion/service/GlassesCaptureRecorder.kt](android/app/src/main/kotlin/com/eddie/evencompanion/service/GlassesCaptureRecorder.kt)
 - [android/app/src/main/kotlin/com/eddie/evencompanion/service/PhoneCaptureRecorder.kt](android/app/src/main/kotlin/com/eddie/evencompanion/service/PhoneCaptureRecorder.kt)
 - [android/app/src/main/kotlin/com/eddie/evencompanion/service/WavRecordingStore.kt](android/app/src/main/kotlin/com/eddie/evencompanion/service/WavRecordingStore.kt)
+- [android/app/src/main/kotlin/com/eddie/evencompanion/service/AudioPlaybackHelper.kt](android/app/src/main/kotlin/com/eddie/evencompanion/service/AudioPlaybackHelper.kt)
+- [android/app/src/main/kotlin/com/eddie/evencompanion/service/AssistantDebugBridge.kt](android/app/src/main/kotlin/com/eddie/evencompanion/service/AssistantDebugBridge.kt)
 - [android/app/src/main/kotlin/com/eddie/evencompanion/service/NavLocationService.kt](android/app/src/main/kotlin/com/eddie/evencompanion/service/NavLocationService.kt)
 - [android/app/src/main/kotlin/com/eddie/evencompanion/service/RegionSync.kt](android/app/src/main/kotlin/com/eddie/evencompanion/service/RegionSync.kt)
 - [android/app/src/main/kotlin/com/eddie/evencompanion/telephony/TelephonyEventService.kt](android/app/src/main/kotlin/com/eddie/evencompanion/telephony/TelephonyEventService.kt)
@@ -303,8 +317,9 @@ Important Android / native files:
 - Android SDK / platform tools
 - a paired Even G1 glasses set
 - an Android phone with notification access enabled for the app
-- an OpenAI API key if you want Chat mode to work end to end
-- a reachable Whisper-compatible transcription endpoint (see below)
+- Tailscale connected to the tailnet with device access to the shared Office
+  Companion hub on `deepthought` (`https://deepthought.tail082c0b.ts.net:9448`)
+  for Chat, Quick Ask, Office Assistant, and QuickNote transcription
 
 Primary target: Samsung Galaxy S24 Ultra on current Android. Other devices
 are not exercised.
@@ -338,59 +353,33 @@ are not exercised.
 - Location: required for walking navigation and region sync.
 - Foreground service: keeps the app working while backgrounded.
 
-### Chat backend configuration
+### Office Companion Hub configuration
 
-Recommended setup:
+Chat mode, Glance Quick Ask, the phone **Office Assistant** screen, and
+QuickNote transcription all connect exclusively to the shared **Office
+Companion hub** on `deepthought`
+(`https://deepthought.tail082c0b.ts.net:9448`). Reasoning runs on DeepThought
+via `/v1/converse`, while interactive speech-to-text and text-to-speech route
+through Hatchet to the M1 Mac (`/v1/voice/transcribe`, `/v1/voice/speak`,
+`/v1/voice/voices`). There are no direct OpenAI, Speaches, or Ollama calls and
+no API keys or bearer tokens stored in the app.
 
-- install one APK
-- open `Settings > API / Assistant`
-- save your API key once
-- optionally save base URL and model overrides
+Setup and controls:
 
-The API key is stored in secure storage; non-secret overrides go into app
-preferences. Both persist across restarts and normal upgrades.
-
-Optional `dart-define` fallback:
-
-```powershell
-flutter run --dart-define="OPENAI_API_KEY=sk-..."
-```
-
-```powershell
---dart-define="CHAT_API_BASE_URL=https://api.openai.com/v1"
---dart-define="CHAT_MODEL=gpt-4.1-mini"
---dart-define="TRANSCRIPTION_API_BASE_URL=http://deepthought:56478/v1"
---dart-define="CHAT_TRANSCRIPTION_MODEL=deepdml/faster-whisper-large-v3-turbo-ct2"
---dart-define="CHAT_TRANSCRIPTION_LANGUAGE=en"
---dart-define="CHAT_MAX_OUTPUT_TOKENS=220"
---dart-define="CHAT_MAX_RESPONSE_CHARS=900"
---dart-define="CHAT_MAX_HISTORY_MESSAGES=16"
-```
-
-Pass the raw key value; do not wrap it in square brackets.
-
-### Speech-to-text runs on the local whisper-server
-
-Transcription does not go to OpenAI. Quick Ask, Chat mode and QuickNote all
-post to the self-hosted Speaches `whisper-server` on `deepthought`
-(`http://deepthought:56478/v1`, model
-`deepdml/faster-whisper-large-v3-turbo-ct2`), reached over Tailscale. It is
-unmetered and measured at 0.34 s for 9.7 s of glasses audio, roughly 28x
-realtime on the RTX 3090, which is faster than the OpenAI round trip.
-
-Consequences worth knowing:
-
-- The endpoint is **tailnet-only and unauthenticated**, so no API key is sent.
-  A bearer is attached only when the transcription base URL is `https://`,
-  which keeps a token off a cleartext request to a host that ignores it.
-- There is **no fallback to OpenAI**. If the box is asleep or the tailnet is
-  down, transcription fails and the glasses show `Whisper unreachable`. That
-  is deliberate: a silent fallback would spend OpenAI credit without saying so.
-- The **reasoning call still goes to OpenAI** (`CHAT_API_BASE_URL`). Only
-  speech-to-text moved. Quick Ask therefore needs the local box for the
-  transcript and OpenAI for the answer.
-- Override both the URL and the model at runtime under Settings → API, so
-  repointing at a different endpoint needs no rebuild.
+- **Tailscale device auth:** handled automatically by Tailscale Serve; verify
+  access from `Settings > Office Companion Hub > Test connection`.
+- **Hub URL override:** defaults to `https://deepthought.tail082c0b.ts.net:9448`;
+  override at runtime under `Settings > Office Companion Hub` or at build time
+  with `--dart-define="OFFICE_HUB_BASE_URL=..."`.
+- **Spoken responses toggle (global, off by default):** text-only on glasses
+  and phone unless switched on (e.g. when using headphones). Available on the
+  Home screen (Office Assistant card), the Office Assistant top bar, and
+  `Settings > Office Companion Hub`. Supported voices are discovered
+  dynamically from `/v1/voice/voices` (currently `Samantha` returning WAV).
+- **No silent fallback or auto-retries:** if the hub or Mac speech worker is
+  busy (`429`) or offline (`503`), the glasses show a short status message and
+  stop cleanly. Full details live in
+  [docs/office-hub-integration.md](docs/office-hub-integration.md).
 
 ### Debug logging
 
@@ -412,9 +401,8 @@ Consequences worth knowing:
 
 ```powershell
 flutter run
-flutter run --dart-define="OPENAI_API_KEY=sk-..."
 flutter build apk --debug
-flutter build apk --release --dart-define="OPENAI_API_KEY=sk-..."
+flutter build apk --release
 ```
 
 Validation note: `flutter run` is useful for iteration but is not enough as
@@ -433,8 +421,10 @@ Working well:
 - Glance notification carousel with single-tap paging, deliberate dismissal
   and the call HUD
 - QuickNote: right long-press → `0x21` → `0x1e c8` LC3 audio stream →
-  STT → tidy → categorised notes in a 3-tab Notes panel
-- Chat mode end-to-end voice loop with `0x52` streaming
+  Office hub STT → local tidy & categorisation → 3-tab Notes panel
+- Chat mode, Glance Quick Ask, and Phone Office Assistant wired to the shared
+  Office Companion hub with paginated `0x4E` replies (`F5 01` paging) and
+  optional Mac WAV speech playback (global Spoken responses toggle, default off)
 - glasses-mic Capture and phone-mic recording, with a shared recordings list
 - walking navigation on the `0x0a` card (passed a live walk on 2026-11-07),
   with region sync
@@ -447,7 +437,6 @@ In progress / needs more device validation:
 - Navigate: longer real-world walks; the Google Maps notification fallback
   has not been device-tested since its rewrite
 - Capture stop/save semantics under continued real-world use
-- Chat latency, retries and edge-case error handling
 - left/right render synchronisation under rapid notification arrival
 
 The live task queue is [docs/current-worklist.md](docs/current-worklist.md).
@@ -498,6 +487,7 @@ App implementation layer (private):
 - [docs/current-architecture.md](docs/current-architecture.md)
 - [docs/current-behaviour.md](docs/current-behaviour.md)
 - [docs/current-worklist.md](docs/current-worklist.md)
+- [docs/office-hub-integration.md](docs/office-hub-integration.md)
 - [docs/cartographer-contract.md](docs/cartographer-contract.md)
 - [docs/plans/](docs/plans/)
 - [docs/versioning.md](docs/versioning.md)

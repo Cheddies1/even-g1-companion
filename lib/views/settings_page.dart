@@ -2,10 +2,12 @@ import 'package:even_companion/ble_manager.dart';
 import 'package:even_companion/models/notification_package_preference.dart';
 import 'package:even_companion/services/app_log.dart';
 import 'package:even_companion/services/app_settings_store.dart';
-import 'package:even_companion/services/assistant_backend_config.dart';
 import 'package:even_companion/services/companion_controller.dart';
 import 'package:even_companion/services/device_status_service.dart';
 import 'package:even_companion/services/notification_settings_store.dart';
+import 'package:even_companion/services/office_hub_client.dart';
+import 'package:even_companion/services/office_hub_config.dart';
+import 'package:even_companion/services/phone_assistant_service.dart';
 import 'package:flutter/material.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -16,25 +18,23 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  late final TextEditingController _apiKeyController;
-  late final TextEditingController _baseUrlController;
-  late final TextEditingController _chatModelController;
-  late final TextEditingController _transcriptionModelController;
-  late final TextEditingController _transcriptionBaseUrlController;
+  late final TextEditingController _hubUrlController;
 
   bool _initialized = false;
   bool _saving = false;
-  bool _obscureApiKey = true;
+  String _selectedVoice = '';
   bool _t3NotifyEnabled = false;
+
+  bool _probingHub = false;
+  HubHealth? _hubHealth;
+  HubIdentity? _hubIdentity;
+  HubVoices? _hubVoices;
+  String? _hubProbeError;
 
   @override
   void initState() {
     super.initState();
-    _apiKeyController = TextEditingController();
-    _baseUrlController = TextEditingController();
-    _chatModelController = TextEditingController();
-    _transcriptionModelController = TextEditingController();
-    _transcriptionBaseUrlController = TextEditingController();
+    _hubUrlController = TextEditingController();
     AppSettingsStore.get.addListener(_handleStoreChanged);
     NotificationSettingsStore.get.addListener(_handleStoreChanged);
     CompanionController.get.addListener(_handleStoreChanged);
@@ -55,6 +55,7 @@ class _SettingsPageState extends State<SettingsPage> {
     setState(() {
       _initialized = true;
     });
+    _probeHub();
   }
 
   void _handleStoreChanged() {
@@ -66,11 +67,52 @@ class _SettingsPageState extends State<SettingsPage> {
 
   void _applyStoreValues() {
     final settings = AppSettingsStore.get;
-    _apiKeyController.text = settings.apiKey;
-    _baseUrlController.text = settings.baseUrl;
-    _chatModelController.text = settings.chatModel;
-    _transcriptionModelController.text = settings.transcriptionModel;
-    _transcriptionBaseUrlController.text = settings.transcriptionBaseUrl;
+    _hubUrlController.text = settings.officeHubBaseUrl;
+    _selectedVoice = settings.officeHubVoice;
+  }
+
+  Future<void> _probeHub() async {
+    setState(() {
+      _probingHub = true;
+      _hubProbeError = null;
+    });
+    try {
+      final health = await OfficeHubClient.get.healthz();
+      final identity = await OfficeHubClient.get.whoami();
+      HubVoices? voices;
+      if (identity.canConverse) {
+        try {
+          voices = await OfficeHubClient.get.voices();
+        } catch (_) {}
+      }
+      if (!mounted) return;
+      setState(() {
+        _hubHealth = health;
+        _hubIdentity = identity;
+        _hubVoices = voices;
+        if (voices != null &&
+            _selectedVoice.isNotEmpty &&
+            !voices.voices.contains(_selectedVoice)) {
+          _selectedVoice = '';
+        }
+      });
+    } on HubException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _hubProbeError = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _hubProbeError = 'Could not reach the Office hub.';
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _probingHub = false;
+        });
+      }
+    }
   }
 
   Future<void> _save() async {
@@ -79,19 +121,18 @@ class _SettingsPageState extends State<SettingsPage> {
       _saving = true;
     });
     try {
-      await AppSettingsStore.get.saveAssistantSettings(
-        apiKey: _apiKeyController.text,
-        baseUrl: _baseUrlController.text,
-        chatModel: _chatModelController.text,
-        transcriptionModel: _transcriptionModelController.text,
-        transcriptionBaseUrl: _transcriptionBaseUrlController.text,
+      await AppSettingsStore.get.saveOfficeHubSettings(
+        baseUrl: _hubUrlController.text,
+        speakReplies: AppSettingsStore.get.officeHubSpeakReplies,
+        voice: _selectedVoice,
       );
       if (!mounted) {
         return;
       }
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Settings saved')),
+        const SnackBar(content: Text('Office hub settings saved')),
       );
+      await _probeHub();
     } finally {
       if (mounted) {
         setState(() {
@@ -117,75 +158,89 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _buildApiSection() {
-    final config = AssistantBackendConfig.resolve();
-    final hasConfiguredKey = config.isConfigured;
+  Widget _buildOfficeHubSection() {
+    final config = OfficeHubConfig.resolve();
+    final voices = _hubVoices?.voices ?? const <String>[];
+    final defaultVoice = _hubVoices?.defaultVoice ?? '';
+    final dropdownValue =
+        voices.contains(_selectedVoice) ? _selectedVoice : '';
+
     return _buildSectionCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'API / Assistant',
+            'Office Companion Hub',
             style: Theme.of(context).textTheme.titleMedium,
           ),
           const SizedBox(height: 8),
           Text(
-            hasConfiguredKey
-                ? 'Runtime settings override any build defaults. Leave optional fields blank to keep the current fallback values.'
-                : 'No API key is configured yet. Chat and the Glance assistant will keep failing cleanly until you add one here or via a build-time fallback.',
+            'Chat, Quick Ask, QuickNote speech-to-text, and the phone Assistant '
+            'all use the shared Office hub on DeepThought with Tailscale device '
+            'authorisation and Mac speech routing. Leave the URL blank for the '
+            'default tailnet endpoint.',
             style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                   color: const Color(0xFF9AB7C8),
                 ),
           ),
           const SizedBox(height: 12),
           TextField(
-            controller: _apiKeyController,
-            obscureText: _obscureApiKey,
-            decoration: InputDecoration(
-              labelText: 'OpenAI API key',
-              hintText: 'sk-...',
-              suffixIcon: IconButton(
-                onPressed: () {
-                  setState(() {
-                    _obscureApiKey = !_obscureApiKey;
-                  });
+            controller: _hubUrlController,
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(
+              labelText: 'Hub URL override',
+              hintText: OfficeHubConfig.defaultBaseUrl,
+            ),
+          ),
+          const SizedBox(height: 12),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Spoken responses'),
+            subtitle: Text(
+              AppSettingsStore.get.officeHubSpeakReplies
+                  ? 'On — speak replies aloud via Mac voice (WAV) across Chat, Quick Ask and Phone Assistant.'
+                  : 'Off — text only on glasses and phone (skip talkback unless headphones are in).',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: const Color(0xFF9AB7C8),
+                  ),
+            ),
+            value: AppSettingsStore.get.officeHubSpeakReplies,
+            onChanged: (value) {
+              PhoneAssistantService.get.setSpokenResponsesEnabled(value);
+            },
+          ),
+          const SizedBox(height: 8),
+          InputDecorator(
+            decoration: const InputDecoration(
+              labelText: 'Spoken voice (from hub)',
+              isDense: true,
+              border: OutlineInputBorder(),
+              contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            ),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                value: dropdownValue,
+                isExpanded: true,
+                onChanged: (value) {
+                  setState(() => _selectedVoice = value ?? '');
                 },
-                icon: Icon(
-                  _obscureApiKey ? Icons.visibility : Icons.visibility_off,
-                ),
+                items: <DropdownMenuItem<String>>[
+                  DropdownMenuItem<String>(
+                    value: '',
+                    child: Text(
+                      defaultVoice.isNotEmpty
+                          ? 'Hub default ($defaultVoice)'
+                          : 'Hub default',
+                    ),
+                  ),
+                  ...voices.map(
+                    (v) => DropdownMenuItem<String>(
+                      value: v,
+                      child: Text(v),
+                    ),
+                  ),
+                ],
               ),
-            ),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _baseUrlController,
-            decoration: const InputDecoration(
-              labelText: 'Base URL override',
-              hintText: 'https://api.openai.com/v1',
-            ),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _chatModelController,
-            decoration: const InputDecoration(
-              labelText: 'Chat model override',
-              hintText: 'gpt-4.1-mini',
-            ),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _transcriptionBaseUrlController,
-            decoration: const InputDecoration(
-              labelText: 'Transcription base URL override',
-              hintText: 'http://deepthought:56478/v1',
-            ),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _transcriptionModelController,
-            decoration: const InputDecoration(
-              labelText: 'Transcription model override',
-              hintText: 'deepdml/faster-whisper-large-v3-turbo-ct2',
             ),
           ),
           const SizedBox(height: 14),
@@ -194,37 +249,48 @@ class _SettingsPageState extends State<SettingsPage> {
             runSpacing: 8,
             children: [
               _buildConfigChip(
-                label: config.usingRuntimeApiKey
-                    ? 'API key: runtime'
-                    : (config.apiKey.isNotEmpty
-                        ? 'API key: build fallback'
-                        : 'API key: missing'),
-              ),
-              _buildConfigChip(
                 label: config.usingRuntimeBaseUrl
-                    ? 'Base URL: runtime'
-                    : 'Base URL: fallback',
+                    ? 'URL: override'
+                    : 'URL: default tailnet',
               ),
-              _buildConfigChip(
-                label: config.usingRuntimeChatModel
-                    ? 'Chat model: runtime'
-                    : 'Chat model: fallback',
-              ),
-              _buildConfigChip(
-                label: config.usingRuntimeTranscriptionModel
-                    ? 'Transcription: runtime'
-                    : 'Transcription: fallback',
-              ),
+              if (_hubHealth != null)
+                _buildConfigChip(
+                  label: _hubHealth!.ready ? 'Hub: ready' : 'Hub: starting',
+                ),
+              if (_hubIdentity != null)
+                _buildConfigChip(
+                  label: _hubIdentity!.authenticated
+                      ? 'Auth: ${_hubIdentity!.device ?? 'ok'} (${_hubIdentity!.scopes.join('/')})'
+                      : 'Auth: refused (${_hubIdentity!.reason ?? 'none'})',
+                ),
+              if (_hubVoices != null && _hubVoices!.defaultVoice.isNotEmpty)
+                _buildConfigChip(
+                  label: 'Mac voice: ${_hubVoices!.defaultVoice}',
+                ),
             ],
           ),
+          if (_hubProbeError != null) ...[
+            const SizedBox(height: 10),
+            Text(
+              _hubProbeError!,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: const Color(0xFFE5988B),
+                  ),
+            ),
+          ],
           const SizedBox(height: 14),
-          Row(
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
             children: [
               FilledButton(
                 onPressed: _saving ? null : _save,
                 child: Text(_saving ? 'Saving...' : 'Save settings'),
               ),
-              const SizedBox(width: 10),
+              FilledButton.tonal(
+                onPressed: _probingHub ? null : _probeHub,
+                child: Text(_probingHub ? 'Checking...' : 'Check hub'),
+              ),
               TextButton(
                 onPressed: _saving
                     ? null
@@ -582,7 +648,7 @@ class _SettingsPageState extends State<SettingsPage> {
           : ListView(
               padding: const EdgeInsets.all(16),
               children: [
-                _buildApiSection(),
+                _buildOfficeHubSection(),
                 const SizedBox(height: 16),
                 _buildNotificationFiltersSection(),
                 const SizedBox(height: 16),
@@ -602,11 +668,7 @@ class _SettingsPageState extends State<SettingsPage> {
     NotificationSettingsStore.get.removeListener(_handleStoreChanged);
     CompanionController.get.removeListener(_handleStoreChanged);
     DeviceStatusService.get.removeListener(_handleStoreChanged);
-    _apiKeyController.dispose();
-    _baseUrlController.dispose();
-    _chatModelController.dispose();
-    _transcriptionModelController.dispose();
-    _transcriptionBaseUrlController.dispose();
+    _hubUrlController.dispose();
     super.dispose();
   }
 }

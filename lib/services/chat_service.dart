@@ -1,35 +1,43 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:even_companion/ble_manager.dart';
-import 'package:even_companion/models/chat_message.dart';
 import 'package:even_companion/services/app_log.dart';
-import 'package:even_companion/services/chat_backend.dart';
+import 'package:even_companion/services/capture_service.dart';
 import 'package:even_companion/services/chat_history_store.dart';
-import 'package:even_companion/services/openai_chat_backend.dart';
-import 'package:even_companion/services/openai_transcription_service.dart';
+import 'package:even_companion/services/glasses_answer_paginator.dart';
+import 'package:even_companion/services/office_conversation_session.dart';
+import 'package:even_companion/services/office_hub_client.dart';
+import 'package:even_companion/services/phone_capture_service.dart';
 import 'package:even_companion/services/proto.dart';
-import 'package:even_companion/services/streaming_render_queue.dart';
 import 'package:even_companion/services/text_service.dart';
 
+/// Voice-driven multi-turn Chat mode backed by the shared Office Companion hub.
+///
+/// - Captures audio from the glasses mic (respecting the single-mic rule).
+/// - Sends audio to `POST /v1/voice/transcribe` (Mac voice queue via hub).
+/// - Streams replies from `POST /v1/converse` (`mode: "voice"`, `client.kind: "even"`),
+///   preserving hub `session_id` across follow-up turns until Chat mode exits.
+/// - Renders hub responses onto the G1 using [GlassesAnswerPaginator]: single-page
+///   full-width `0x4E` when concise, tap-enabled `0x4E` (`F5 01` L/R paging) when
+///   multi-page.
+/// - Speaks each `sentence.speak` string via `POST /v1/voice/speak` (WAV playback)
+///   when spoken replies are enabled.
+/// - Supports immediate barge-in/cancellation (`F5 00`, mode switch, transport
+///   loss) via `POST /v1/converse/cancel` and audio stop.
 class ChatService {
   static const _closeGestureGraceWindow = Duration(milliseconds: 1500);
-  static const _maxGlassesResponseChars = 900;
+  static const _tag = 'Chat';
 
   static ChatService? _instance;
   static ChatService get get => _instance ??= ChatService._();
 
   ChatService._({
-    ChatBackend? backend,
-    OpenAiTranscriptionService? transcriptionService,
-  })  : _backend = backend ?? OpenAiChatBackend(),
-        _transcriptionService =
-            transcriptionService ?? OpenAiTranscriptionService();
+    OfficeConversationSession? session,
+  }) : _session = session ?? OfficeConversationSession(logTag: _tag);
 
-  final ChatBackend _backend;
-  final OpenAiTranscriptionService _transcriptionService;
+  final OfficeConversationSession _session;
 
-  String? _sessionId;
+  String? _historySessionId;
   int _sessionVersion = 0;
   bool _modeActive = false;
   bool _isListening = false;
@@ -38,15 +46,31 @@ class ChatService {
   DateTime? _lastSubmitStartedAt;
   int _messageSequence = 0;
   int _persistedMessageCount = 0;
-  StreamingRenderQueue? _renderQueue;
-  Completer<void>? _renderQueueDrainedCompleter;
-  final List<ChatMessage> _messages = <ChatMessage>[];
 
-  bool get hasActiveSession => _sessionId != null;
+  GlassesAnswerPages _pages =
+      const GlassesAnswerPages(pages: <String>[], useTapSurface: false);
+  int _currentPageIndex = 0;
+  String _lastStatusLabel = '';
+
+  bool get hasActiveSession => _historySessionId != null;
+  String? get hubSessionId => _session.hubSessionId;
   bool get isDisplayVisible => _isDisplayVisible;
   bool get isListening => _isListening;
   bool get isThinking => _isThinking;
+  bool get isSpeaking => _session.isSpeaking;
+  bool get isBusy => _isListening || _isThinking || _session.isSpeaking;
   bool get isReady => _modeActive && !_isListening && !_isThinking;
+
+  /// True when a multi-page Chat reply is up on the tap-enabled `0x4E` surface,
+  /// so single taps (`F5 01` L/R) page through it.
+  bool get isTapPagingActive =>
+      _modeActive &&
+      _isDisplayVisible &&
+      _pages.isMultiPage &&
+      Proto.isTapSurfaceOpen;
+
+  int get pageCount => _pages.pageCount;
+  int get currentPageIndex => _currentPageIndex;
 
   void markDisplayVisible({
     required bool value,
@@ -67,85 +91,137 @@ class ChatService {
     await resetSession();
     _modeActive = true;
     _sessionVersion++;
-    _sessionId = DateTime.now().millisecondsSinceEpoch.toString();
+    _historySessionId = DateTime.now().millisecondsSinceEpoch.toString();
     _messageSequence = 0;
     _persistedMessageCount = 0;
-    final startedAt = DateTime.now();
+    _session.warm();
     await ChatHistoryStore.get.startSession(
-      id: _sessionId!,
-      startedAt: startedAt,
+      id: _historySessionId!,
+      startedAt: DateTime.now(),
     );
     if (showReadyCard) {
       await _showText('Chat ready\nTilt up to talk');
     }
     AppLog.info(
-      '${DateTime.now()} session started -> $_sessionId',
-      tag: 'Chat',
+      '${DateTime.now()} session started -> $_historySessionId',
+      tag: _tag,
     );
   }
 
   Future<void> resetSession() async {
-    final sessionId = _sessionId;
-    final shouldDeleteSession = sessionId != null && _persistedMessageCount == 0;
-    final shouldCloseSession = sessionId != null && _persistedMessageCount > 0;
+    final historyId = _historySessionId;
+    final shouldDeleteSession =
+        historyId != null && _persistedMessageCount == 0;
+    final shouldCloseSession = historyId != null && _persistedMessageCount > 0;
 
     _sessionVersion++;
     _modeActive = false;
     _isListening = false;
     _isThinking = false;
-    markDisplayVisible(value: false, source: 'Chat.resetSession');
     _lastSubmitStartedAt = null;
     _messageSequence = 0;
     _persistedMessageCount = 0;
-    _cancelRenderQueue();
-    _messages.clear();
-    _sessionId = null;
+    _pages = const GlassesAnswerPages(pages: <String>[], useTapSurface: false);
+    _currentPageIndex = 0;
+    _lastStatusLabel = '';
+    _historySessionId = null;
+
+    markDisplayVisible(value: false, source: 'Chat.resetSession');
+
+    await _session.resetSession();
     await BleManager.invokeMethod('cancelGlassesCapture');
     await Proto.stopStreamingText(sendFinalFrame: false);
     await TextService.get.stopTextSendingByOS();
     await Proto.exit();
+
     if (shouldDeleteSession) {
-      await ChatHistoryStore.get.deleteSession(sessionId);
+      await ChatHistoryStore.get.deleteSession(historyId);
     } else if (shouldCloseSession) {
       await ChatHistoryStore.get.endSession(
-        sessionId: sessionId,
+        sessionId: historyId,
         endedAt: DateTime.now(),
       );
     }
-    AppLog.info('${DateTime.now()} session reset', tag: 'Chat');
+    AppLog.info('${DateTime.now()} session reset', tag: _tag);
   }
 
-  Future<void> closeVisibleDisplay() async {
+  /// Cancels any active listening/turn/speech if in progress; otherwise closes
+  /// the visible display while keeping the hub conversation session alive for
+  /// follow-up questions.
+  Future<String> cancelOrCloseDisplay() async {
     if (!_modeActive) {
-      return;
+      return 'Chat not active';
+    }
+    final wasActive = _isListening || _isThinking || _session.isBusy;
+    if (wasActive) {
+      _sessionVersion++;
+      _isListening = false;
+      _isThinking = false;
+      await BleManager.invokeMethod('cancelGlassesCapture');
+      await _session.cancelActiveTurn();
+    } else {
+      await _session.stopSpeaking();
     }
 
-    _cancelRenderQueue();
+    _pages = const GlassesAnswerPages(pages: <String>[], useTapSurface: false);
+    _currentPageIndex = 0;
     await Proto.stopStreamingText(sendFinalFrame: false);
     await TextService.get.stopTextSendingByOS();
     await Proto.exit();
-    markDisplayVisible(value: false, source: 'Chat.closeVisibleDisplay');
-    AppLog.info('${DateTime.now()} visible display closed', tag: 'Chat');
+    markDisplayVisible(value: false, source: 'Chat.cancelOrCloseDisplay');
+    AppLog.info(
+      '${DateTime.now()} ${wasActive ? 'turn cancelled' : 'visible display closed'}',
+      tag: _tag,
+    );
+    return wasActive ? 'Chat cancelled' : 'Chat ready';
+  }
+
+  Future<void> closeVisibleDisplay() async {
+    await cancelOrCloseDisplay();
+  }
+
+  /// Immediately stops any in-progress spoken WAV reply without closing the
+  /// glasses display or resetting the session.
+  Future<void> stopSpeaking() => _session.stopSpeaking();
+
+  Future<void> nextPage() async {
+    if (!isTapPagingActive) return;
+    if (_currentPageIndex + 1 >= _pages.pageCount) return;
+    _currentPageIndex++;
+    await _renderCurrentPage();
+  }
+
+  Future<void> previousPage() async {
+    if (!isTapPagingActive) return;
+    if (_currentPageIndex <= 0) return;
+    _currentPageIndex--;
+    await _renderCurrentPage();
   }
 
   Future<String> startListening() async {
     if (!_modeActive) {
-      await enterMode();
+      await enterMode(showReadyCard: false);
     }
     if (_isThinking) {
-      await _showText('Still thinking...');
+      await _showText('Still working...\nDouble-tap to cancel');
       return 'Chat still thinking';
     }
     if (_isListening) {
       return 'Already listening';
     }
 
-    // Clean exit from any active 0x52 streaming surface from a previous
-    // turn. The firmware needs 0x18 before mic audio routes correctly
-    // after a 0x52 session. Skip if nothing is active to avoid unnecessary
-    // BLE round-trips that can destabilise a marginal connection.
-    if (_renderQueue != null || Proto.isStreamingTextActive) {
-      _cancelRenderQueue();
+    // One microphone rule: refuse if a saved recording owns the audio session.
+    if (PhoneCaptureService.get.isRecording || CaptureService.get.isRecording) {
+      await _showText('Mic busy\nStop recording first');
+      return 'Mic busy with recording';
+    }
+
+    // Barge-in: stop speaking if the user tilts up for a follow-up while the
+    // previous answer is still playing aloud.
+    await _session.stopSpeaking();
+    _session.warm();
+
+    if (Proto.isStreamingTextActive || Proto.isTapSurfaceOpen) {
       await Proto.stopStreamingText(sendFinalFrame: false);
       await TextService.get.stopTextSendingByOS();
       await Proto.exit();
@@ -165,8 +241,10 @@ class ChatService {
     }
 
     _isListening = true;
+    _pages = const GlassesAnswerPages(pages: <String>[], useTapSurface: false);
+    _currentPageIndex = 0;
     await _showText('Listening...');
-    AppLog.info('${DateTime.now()} listening started', tag: 'Chat');
+    AppLog.info('${DateTime.now()} listening started', tag: _tag);
     return 'Listening for chat';
   }
 
@@ -189,91 +267,243 @@ class ChatService {
       await Proto.exit();
 
       if (filePath.isEmpty) {
-        throw const ChatFlowException('No recorded audio to transcribe');
-      }
-
-      final transcript = await _transcriptionService.transcribe(filePath);
-      await _deleteTempFile(filePath);
-
-      if (!_isCurrentRequest(requestVersion)) {
-        return 'Chat session changed';
-      }
-
-      if (transcript.isEmpty) {
         await _showText("Didn't catch that");
-        return 'No speech detected';
+        return 'No recorded audio';
       }
 
-      final cleanedTranscript = _cleanText(transcript);
-      _messages.add(
-        ChatMessage(
-          role: ChatRole.user,
-          content: cleanedTranscript,
-        ),
-      );
-      await _persistMessage(
-        role: ChatRole.user,
-        text: cleanedTranscript,
-      );
-
-      // Phase 1: show user question via 0x4E.
-      await _showText('You: $cleanedTranscript');
-      AppLog.info(
-        '${DateTime.now()} user question displayed -> len=${cleanedTranscript.length}',
-        tag: 'Chat',
-      );
-
-      if (!_isCurrentRequest(requestVersion)) {
-        return 'Chat session changed';
-      }
-
-      // Phase 2: show "Thinking..." while the backend starts.
-      await _showText('Thinking...');
-
-      // Phase 3: stream assistant reply via fresh 0x52 surface.
-      // The method handles message persistence and display internally.
-      await _streamAssistantReply(
+      return await _runWavTurn(
         requestVersion,
-        backend: _backend,
-        messages: List<ChatMessage>.from(_messages),
+        filePath,
+        deleteAfter: true,
       );
-      return 'Assistant replied';
-    } on ChatTranscriptionException catch (e) {
-      AppLog.error(
-        '${DateTime.now()} transcription error -> ${e.kind} | ${e.message}',
-        tag: 'Chat',
-      );
-      await _showText(_transcriptionErrorMessage(e));
-      return 'Speech error';
-    } on ChatBackendException catch (e) {
-      AppLog.error(
-        '${DateTime.now()} backend error -> ${e.kind} | ${e.message}',
-        tag: 'Chat',
-      );
-      await _showText(_backendErrorMessage(e));
-      return 'Chat backend error';
-    } on ChatFlowException catch (e) {
-      AppLog.error(
-        '${DateTime.now()} flow error -> ${e.message}',
-        tag: 'Chat',
-      );
-      await _showText(_flowErrorMessage(e));
-      return e.message;
-    } catch (e) {
-      await _showText('Something went wrong');
-      AppLog.error('${DateTime.now()} submit failed -> $e', tag: 'Chat');
-      return 'Chat failed';
     } finally {
-      _isThinking = false;
+      if (_isCurrentRequest(requestVersion)) {
+        _isThinking = false;
+      }
     }
   }
 
+  /// Debug/test entry point: runs a real hub turn through Chat mode (text or
+  /// WAV), displaying the paginated answer on the glasses and persisting to
+  /// ChatHistoryStore.
+  Future<HubTurnResult?> runDebugTurn({
+    String? text,
+    String? wavPath,
+    String mode = 'voice',
+    bool? speakReplies,
+  }) async {
+    if (!_modeActive) {
+      await enterMode(showReadyCard: false);
+    }
+    final requestVersion = _sessionVersion;
+    _isThinking = true;
+    _lastSubmitStartedAt = DateTime.now();
+    try {
+      if (wavPath != null && wavPath.isNotEmpty) {
+        HubTurnResult? result;
+        await _runWavTurn(
+          requestVersion,
+          wavPath,
+          mode: mode,
+          speakReplies: speakReplies,
+          deleteAfter: false,
+          onResult: (r) => result = r,
+        );
+        return result;
+      }
+      if (text != null && text.trim().isNotEmpty) {
+        return await _runTextTurn(
+          requestVersion,
+          text.trim(),
+          mode: mode,
+          speakReplies: speakReplies,
+        );
+      }
+      return null;
+    } finally {
+      if (_isCurrentRequest(requestVersion)) {
+        _isThinking = false;
+      }
+    }
+  }
+
+  Future<String> _runWavTurn(
+    int requestVersion,
+    String filePath, {
+    String mode = 'voice',
+    bool? speakReplies,
+    bool deleteAfter = true,
+    void Function(HubTurnResult)? onResult,
+  }) async {
+    var emptySpeech = false;
+    String? heardTranscript;
+    try {
+      final result = await _session.submitWavFile(
+        filePath,
+        mode: mode,
+        speakReplies: speakReplies,
+        deleteAfter: deleteAfter,
+        onStatus: (phase, source) => _handleStatus(requestVersion, phase, source),
+        onTranscript: (transcript) async {
+          heardTranscript = transcript;
+          if (!_isCurrentRequest(requestVersion)) return;
+          await _persistMessage(role: 'user', text: transcript);
+          await _showText('You: ${_shortPreview(transcript)}');
+        },
+        onEmptyTranscript: () async {
+          emptySpeech = true;
+          if (!_isCurrentRequest(requestVersion)) return;
+          await _showText("Didn't catch that");
+        },
+        onSentence: (_, all) => _handleSentences(requestVersion, all),
+        onSpeechError: (err) {
+          AppLog.error(
+            '${DateTime.now()} spoken reply error: code=${err.code}',
+            tag: _tag,
+          );
+        },
+      );
+
+      if (emptySpeech) return 'No speech detected';
+      if (!_isCurrentRequest(requestVersion) || result == null) {
+        return 'Chat cancelled';
+      }
+      onResult?.call(result);
+      await _commitFinalResult(requestVersion, result);
+      return result.interrupted ? 'Chat interrupted' : 'Assistant replied';
+    } on HubException catch (e) {
+      if (e.isCancelled || !_isCurrentRequest(requestVersion)) {
+        return 'Chat cancelled';
+      }
+      AppLog.error(
+        '${DateTime.now()} hub error: code=${e.code} http=${e.statusCode} afterTranscript=${heardTranscript != null}',
+        tag: _tag,
+      );
+      await _showText(
+        GlassesAnswerPaginator.formatError(
+          e,
+          isVoice: heardTranscript == null,
+        ),
+      );
+      return 'Hub error: ${e.code}';
+    } catch (e) {
+      if (!_isCurrentRequest(requestVersion)) {
+        return 'Chat cancelled';
+      }
+      AppLog.error('${DateTime.now()} unexpected chat error: $e', tag: _tag);
+      await _showText('Something went wrong');
+      return 'Chat failed';
+    }
+  }
+
+  Future<HubTurnResult?> _runTextTurn(
+    int requestVersion,
+    String text, {
+    String mode = 'voice',
+    bool? speakReplies,
+  }) async {
+    await _persistMessage(role: 'user', text: text);
+    await _showText('You: ${_shortPreview(text)}');
+    try {
+      final result = await _session.submitText(
+        text,
+        mode: mode,
+        speakReplies: speakReplies,
+        onStatus: (phase, source) => _handleStatus(requestVersion, phase, source),
+        onSentence: (_, all) => _handleSentences(requestVersion, all),
+        onSpeechError: (err) {
+          AppLog.error(
+            '${DateTime.now()} spoken reply error: code=${err.code}',
+            tag: _tag,
+          );
+        },
+      );
+      if (!_isCurrentRequest(requestVersion) || result == null) {
+        return null;
+      }
+      await _commitFinalResult(requestVersion, result);
+      return result;
+    } on HubException catch (e) {
+      if (e.isCancelled || !_isCurrentRequest(requestVersion)) {
+        return null;
+      }
+      AppLog.error(
+        '${DateTime.now()} hub error: code=${e.code} http=${e.statusCode}',
+        tag: _tag,
+      );
+      await _showText(GlassesAnswerPaginator.formatError(e));
+      return null;
+    }
+  }
+
+  Future<void> _handleStatus(
+    int requestVersion,
+    String phase,
+    String? source,
+  ) async {
+    if (!_isCurrentRequest(requestVersion) || _pages.pageCount > 0) {
+      return;
+    }
+    final label = GlassesAnswerPaginator.formatStatus(phase, source: source);
+    if (label == _lastStatusLabel) return;
+    _lastStatusLabel = label;
+    await _showText(label);
+  }
+
+  Future<void> _handleSentences(
+    int requestVersion,
+    List<HubSentence> sentences,
+  ) async {
+    if (!_isCurrentRequest(requestVersion)) return;
+    final nextPages = GlassesAnswerPaginator.paginate(sentences);
+    if (nextPages.pageCount == 0) return;
+
+    final wasMultiPage = _pages.isMultiPage;
+    _pages = nextPages;
+    if (_currentPageIndex >= _pages.pageCount) {
+      _currentPageIndex = 0;
+    }
+
+    // Re-render page 0 as sentences stream in (or update page footer when
+    // additional pages arrive), without jumping away if the user already
+    // paged forward.
+    if (_currentPageIndex == 0 || (!wasMultiPage && _pages.isMultiPage)) {
+      await _renderCurrentPage();
+    }
+  }
+
+  Future<void> _commitFinalResult(
+    int requestVersion,
+    HubTurnResult result,
+  ) async {
+    if (!_isCurrentRequest(requestVersion)) return;
+    final persistedText = _formatForHistory(result);
+    if (persistedText.isNotEmpty) {
+      await _persistMessage(role: 'assistant', text: persistedText);
+    }
+    final finalPages = GlassesAnswerPaginator.paginate(result.sentences);
+    if (finalPages.pageCount > 0) {
+      _pages = finalPages;
+      if (_currentPageIndex >= _pages.pageCount) {
+        _currentPageIndex = 0;
+      }
+      await _renderCurrentPage();
+    }
+  }
+
+  Future<void> _renderCurrentPage() async {
+    if (!_modeActive || _pages.pageCount == 0) return;
+    final pageText = _pages.pages[_currentPageIndex];
+    await _showText(pageText, tapSurface: _pages.useTapSurface);
+  }
+
+  /// Only guards the short self-inflicted `F5 00` window immediately after
+  /// tilt-down submit clears the listening screen. Deliberate double-taps
+  /// afterwards are NOT ignored — they cancel an active turn or close the
+  /// visible reply.
   bool shouldIgnoreCloseGesture() {
     if (!_modeActive) {
       return false;
-    }
-    if (_isListening || _isThinking) {
-      return true;
     }
     final lastSubmitStartedAt = _lastSubmitStartedAt;
     if (lastSubmitStartedAt == null) {
@@ -284,7 +514,7 @@ class ChatService {
   }
 
   String get summary =>
-      'Chat mode reuses glasses audio capture, transcribes speech, sends it to a swappable backend, and renders the reply on the glasses while the mode stays active.';
+      'Chat mode streams multi-turn voice conversations through the shared Office Companion hub and Mac speech worker, with paginated glasses display and optional spoken WAV replies.';
 
   Future<void> showReadyPrompt() async {
     if (!_modeActive || _isListening || _isThinking) {
@@ -293,175 +523,34 @@ class ChatService {
     await _showText('Chat ready\nTilt up to talk');
   }
 
-  // -- Display primitives --------------------------------------------------
-
-  /// Show text via 0x4E (the proven legacy text path). Clears any active
-  /// 0x52 streaming surface first.
-  Future<void> _showText(String text) async {
+  Future<void> _showText(String text, {bool tapSurface = false}) async {
     if (!_modeActive) {
       return;
     }
-    _cancelRenderQueue();
     await Proto.stopStreamingText(sendFinalFrame: false);
+    if (!tapSurface && Proto.isTapSurfaceOpen) {
+      await TextService.get.stopTextSendingByOS();
+      await Proto.exit();
+    }
     markDisplayVisible(value: true, source: 'Chat.showText');
-    await TextService.get.startSendText(text);
+    await TextService.get.startSendText(text, tapSurface: tapSurface);
   }
 
-  /// Init a fresh 0x52 surface, create the render queue, and start draining.
-  /// Returns when the queue has fully drained (all text displayed).
-  Future<void> _streamAssistantReply(
-    int requestVersion, {
-    required ChatBackend backend,
-    required List<ChatMessage> messages,
-  }) async {
-    // Clear the 0x4E "Thinking..." and start a fresh 0x52 surface.
-    await TextService.get.stopTextSendingByOS();
-    await Proto.exit();
-    await Proto.startStreamingText();
-
-    _renderQueueDrainedCompleter = Completer<void>();
-    _renderQueue = StreamingRenderQueue(
-      sendLine: _sendQueuedLine,
-      onDrained: _onRenderQueueDrained,
-    );
-
-    final answerBuffer = StringBuffer();
-
-    try {
-      var sawVisibleStreamChunk = false;
-      await for (final chunk in backend.stream(messages: messages)) {
-        if (!_isCurrentRequest(requestVersion)) {
-          _cancelRenderQueue();
-          return;
-        }
-
-        if (chunk.isEmpty) {
-          continue;
-        }
-
-        if (!sawVisibleStreamChunk) {
-          sawVisibleStreamChunk = true;
-          AppLog.info('${DateTime.now()} assistant stream started', tag: 'Chat');
-        }
-        answerBuffer.write(chunk);
-        _renderQueue?.appendText(chunk);
-      }
-
-      final streamedText = _cleanText(answerBuffer.toString());
-      AppLog.info(
-        '${DateTime.now()} backend complete -> len=${streamedText.length}',
-        tag: 'Chat',
-      );
-
-      if (streamedText.isEmpty) {
-        _cancelRenderQueue();
-        throw const ChatBackendException(
-          'Chat backend returned no text',
-          kind: ChatBackendErrorKind.generic,
-        );
-      }
-
-      // Signal the render queue to drain remaining text and wait.
-      _renderQueue?.markBackendComplete();
-      final drainCompleter = _renderQueueDrainedCompleter;
-      if (drainCompleter != null && !drainCompleter.isCompleted) {
-        await drainCompleter.future;
-      }
-
-      final cleanedAnswer = _capForGlasses(streamedText);
-      _messages.add(
-        ChatMessage(
-          role: ChatRole.assistant,
-          content: cleanedAnswer,
-        ),
-      );
-      await _persistMessage(
-        role: ChatRole.assistant,
-        text: cleanedAnswer,
-      );
-      AppLog.info(
-        '${DateTime.now()} assistant reply sent -> chars=${cleanedAnswer.length}, turns=${_messages.length}',
-        tag: 'Chat',
-      );
-    } on ChatBackendException catch (e) {
-      final queueStarted = _renderQueue?.isDraining ?? false;
-      _cancelRenderQueue();
-      if (queueStarted) {
-        rethrow;
-      }
-
-      AppLog.info('${DateTime.now()} fallback to 0x4E', tag: 'Chat');
-      await Proto.stopStreamingText(sendFinalFrame: false);
-      final answer = await backend.send(messages: messages);
-      final cleanedAnswer = _capForGlasses(_cleanText(answer));
-      _messages.add(
-        ChatMessage(
-          role: ChatRole.assistant,
-          content: cleanedAnswer,
-        ),
-      );
-      await _persistMessage(
-        role: ChatRole.assistant,
-        text: cleanedAnswer,
-      );
-      await _showText('G1: $cleanedAnswer');
-      return;
-    } catch (_) {
-      _cancelRenderQueue();
-      rethrow;
-    }
-  }
-
-  // -- Render queue callbacks ----------------------------------------------
-
-  Future<void> _sendQueuedLine(
-    int line,
-    String text, {
-    required bool isActive,
-  }) async {
-    if (!_modeActive) return;
-    markDisplayVisible(value: true, source: 'Chat.stream');
-    // Both lines use plain text packets (no cursor frame) — matching
-    // the official app's 0x52 pattern from the BLE capture. Line 1 is
-    // always '\n' (cursor marker), line 2 carries all text content.
-    await Proto.sendStreamingLine(text, line: line, confirmed: false);
-  }
-
-  void _onRenderQueueDrained() {
-    final completer = _renderQueueDrainedCompleter;
-    if (completer != null && !completer.isCompleted) {
-      completer.complete();
-    }
-  }
-
-  void _cancelRenderQueue() {
-    _renderQueue?.cancel();
-    _renderQueue = null;
-    final completer = _renderQueueDrainedCompleter;
-    if (completer != null && !completer.isCompleted) {
-      completer.complete();
-    }
-    _renderQueueDrainedCompleter = null;
-  }
-
-  // -- Helpers -------------------------------------------------------------
-
-  /// Called when the BLE transport is lost (full or single-leg disconnect).
-  /// Clears runtime flags and cancels the render queue so that stale
-  /// _isListening/_isThinking state cannot block display recovery.
-  /// Must not perform any BLE IO — transport is gone.
+  /// Called when BLE transport is lost. Clears flags and cancels any active
+  /// turn/speech without performing BLE IO.
   void handleTransportLost() {
     _isListening = false;
     _isThinking = false;
     _lastSubmitStartedAt = null;
+    _pages = const GlassesAnswerPages(pages: <String>[], useTapSurface: false);
+    _currentPageIndex = 0;
+    _lastStatusLabel = '';
     markDisplayVisible(value: false, source: 'Chat.handleTransportLost');
-    // Bump the session version so any in-flight completion callback finds
-    // _isCurrentRequest() == false and exits its hot loop cleanly.
     _sessionVersion++;
-    _cancelRenderQueue();
+    _session.handleTransportLost();
     AppLog.info(
       '${DateTime.now()} transport lost — flags cleared',
-      tag: 'Chat',
+      tag: _tag,
     );
   }
 
@@ -470,16 +559,16 @@ class ChatService {
   }
 
   Future<void> _persistMessage({
-    required ChatRole role,
+    required String role,
     required String text,
   }) async {
-    final sessionId = _sessionId;
+    final sessionId = _historySessionId;
     if (sessionId == null) {
       return;
     }
     await ChatHistoryStore.get.appendMessage(
       sessionId: sessionId,
-      role: role.apiRole,
+      role: role,
       text: text,
       sequence: _messageSequence,
       createdAt: DateTime.now(),
@@ -488,67 +577,24 @@ class ChatService {
     _persistedMessageCount++;
   }
 
-  Future<void> _deleteTempFile(String filePath) async {
-    try {
-      final file = File(filePath);
-      if (await file.exists()) {
-        await file.delete();
+  String _formatForHistory(HubTurnResult result) {
+    final buffer = StringBuffer();
+    if (result.text.trim().isNotEmpty) {
+      buffer.write(result.text.trim());
+    }
+    for (final s in result.sentences) {
+      if (s.hasDetail) {
+        if (buffer.isNotEmpty) buffer.write('\n\n');
+        final label = s.detailLabel ?? 'Detail';
+        buffer.write('[$label]\n${s.detailText!.trim()}');
       }
-    } catch (_) {}
-  }
-
-  String _cleanText(String value) {
-    return value.replaceAll(RegExp(r'\s+'), ' ').trim();
-  }
-
-  String _capForGlasses(String value) {
-    if (value.length <= _maxGlassesResponseChars) {
-      return value;
     }
-    return '${value.substring(0, _maxGlassesResponseChars).trimRight()}…';
+    return buffer.toString();
   }
 
-  String _transcriptionErrorMessage(ChatTranscriptionException error) {
-    switch (error.kind) {
-      case ChatTranscriptionErrorKind.auth:
-        return 'API key issue';
-      case ChatTranscriptionErrorKind.timeout:
-        return 'Transcription timed out';
-      case ChatTranscriptionErrorKind.network:
-        // Transcription runs on the self-hosted whisper-server, so a
-        // transport failure here usually means that box is unreachable
-        // rather than the phone being offline. "Network problem" sent
-        // people looking at the wrong thing.
-        return 'Whisper unreachable';
-      case ChatTranscriptionErrorKind.generic:
-        return 'Transcription failed';
-    }
+  String _shortPreview(String text, {int max = 80}) {
+    final cleaned = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (cleaned.length <= max) return cleaned;
+    return '${cleaned.substring(0, max - 1)}...';
   }
-
-  String _backendErrorMessage(ChatBackendException error) {
-    switch (error.kind) {
-      case ChatBackendErrorKind.auth:
-        return 'API key issue';
-      case ChatBackendErrorKind.timeout:
-        return 'Request timed out';
-      case ChatBackendErrorKind.network:
-        return 'Network problem';
-      case ChatBackendErrorKind.generic:
-        return 'Something went wrong';
-    }
-  }
-
-  String _flowErrorMessage(ChatFlowException error) {
-    switch (error.message) {
-      case 'No recorded audio to transcribe':
-        return 'Transcription failed';
-    }
-    return 'Something went wrong';
-  }
-}
-
-class ChatFlowException implements Exception {
-  const ChatFlowException(this.message);
-
-  final String message;
 }

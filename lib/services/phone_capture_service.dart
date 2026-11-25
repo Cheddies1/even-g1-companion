@@ -4,7 +4,10 @@ import 'package:even_companion/ble_manager.dart';
 import 'package:even_companion/services/app_log.dart';
 import 'package:even_companion/models/app_mode.dart';
 import 'package:even_companion/services/capture_service.dart';
+import 'package:even_companion/services/chat_service.dart';
 import 'package:even_companion/services/companion_controller.dart';
+import 'package:even_companion/services/glance_assistant_service.dart';
+import 'package:even_companion/services/phone_assistant_service.dart';
 import 'package:even_companion/services/proto.dart';
 import 'package:even_companion/services/text_service.dart';
 import 'package:flutter/foundation.dart';
@@ -93,7 +96,10 @@ class PhoneCaptureService extends ChangeNotifier {
     // A glasses capture already owns the audio session. Refuse rather than
     // stomping it - the native glasses recorder would keep writing to its
     // own PCM file and the two HUDs would disagree about what is running.
-    if (CaptureService.get.isRecording) {
+    if (CaptureService.get.isRecording ||
+        ChatService.get.isListening ||
+        GlanceAssistantService.get.isListening ||
+        PhoneAssistantService.get.isListening) {
       return PhoneCaptureStartResult.glassesCaptureActive;
     }
 
